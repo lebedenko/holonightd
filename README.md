@@ -95,6 +95,13 @@ max_events = 100000                # Default: 100,000 events
 
 See [docs/holonight-agentd-usage.md](docs/holonight-agentd-usage.md) for agent-service installation, hook configuration, and D-Bus usage.
 
+## Trash retention
+
+The daily `holonight-trash-cleanup.timer` user unit runs retention independently
+of the desktop apps. Retention starts disabled and reads the shared Settings
+policy. See [Trash provider and retention](docs/sdd/trash/README.md) for the policy
+format, mount eligibility and timer activation.
+
 ## Logging & Level Precedence
 
 `holonightd` logs natively to **systemd journal** (`sd_journal_send`) with structured syslog metadata (`MESSAGE`, `PRIORITY`, `SYSLOG_IDENTIFIER=holonightd`).

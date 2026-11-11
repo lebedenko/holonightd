@@ -204,3 +204,16 @@ add_custom_target(tidy
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
   VERBATIM
 )
+
+set(SYSTEMD_USER_UNIT_DIR "${CMAKE_INSTALL_LIBDIR}/systemd/user" CACHE PATH "Systemd user unit installation directory")
+configure_file(systemd/holonight-trash-cleanup.service.in systemd/holonight-trash-cleanup.service @ONLY)
+install(FILES
+    "${CMAKE_CURRENT_BINARY_DIR}/systemd/holonight-trash-cleanup.service"
+    systemd/holonight-trash-cleanup.timer
+    DESTINATION "${SYSTEMD_USER_UNIT_DIR}")
+# Use a relative symlink and install it through CMake so the installer owns it.
+file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/systemd/timers.target.wants")
+file(CREATE_LINK ../holonight-trash-cleanup.timer
+    "${CMAKE_CURRENT_BINARY_DIR}/systemd/timers.target.wants/holonight-trash-cleanup.timer" SYMBOLIC)
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/systemd/timers.target.wants/holonight-trash-cleanup.timer"
+    DESTINATION "${SYSTEMD_USER_UNIT_DIR}/timers.target.wants")

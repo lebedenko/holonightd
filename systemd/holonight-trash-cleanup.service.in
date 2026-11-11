@@ -1,0 +1,6 @@
+[Unit]
+Description=HoloNight Trash retention
+
+[Service]
+Type=oneshot
+ExecStart="@CMAKE_INSTALL_FULL_LIBEXECDIR@/holonight-trash-cleanup"

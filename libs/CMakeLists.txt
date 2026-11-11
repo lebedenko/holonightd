@@ -131,3 +131,14 @@ target_link_libraries(holonightd_core INTERFACE
     holonight_health
     holonight_agent
 )
+
+add_library(holonight_trash SHARED trash/Trash.cpp trash/Policy.cpp)
+set_target_properties(holonight_trash PROPERTIES EXPORT_NAME Trash SOVERSION 0 VERSION ${PROJECT_VERSION})
+target_compile_features(holonight_trash PUBLIC cxx_std_23)
+target_include_directories(holonight_trash PUBLIC
+    $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
+target_link_libraries(holonight_trash PRIVATE tomlplusplus::tomlplusplus holonightd_project_warnings)
+install(TARGETS holonight_trash EXPORT HolonightTrashConfig)
+install(EXPORT HolonightTrashConfig NAMESPACE Holonight:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/HolonightTrash)
+install(FILES ${PROJECT_SOURCE_DIR}/include/holonightd/Trash.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/holonightd)

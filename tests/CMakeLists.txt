@@ -31,6 +31,7 @@ add_executable(holonightd_tests
     test_pacman_collector.cpp
     test_rule_engine.cpp
     test_agent_activity.cpp
+    test_trash.cpp
 )
 
 
@@ -38,6 +39,7 @@ add_executable(holonightd_tests
 target_link_libraries(holonightd_tests
     PRIVATE
         holonightd_core
+        holonight_trash
         GTest::gtest_main
         GTest::gmock
 )
