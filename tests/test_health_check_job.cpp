@@ -21,7 +21,8 @@
 
 TEST(HealthCheckJobTest, ResultsToTextIncludesCommandExitAndOutput) {
   const std::vector<holonightd::CommandResult> results{
-      holonightd::CommandResult{.command = "echo hello", .exit_code = 0, .output = "hello\n"}};
+      holonightd::CommandResult{.command = "echo hello", .exit_code = 0, .output = "hello\n"},
+  };
 
   const auto text = holonightd::HealthCheckJob::resultsToText(results);
   EXPECT_TRUE(text.contains("$ echo hello"));

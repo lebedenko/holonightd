@@ -118,7 +118,7 @@ TEST(DaemonTest, RespondsPromptlyToStopSignal) {
   std::atomic_bool stop{false};
   const auto start_time = std::chrono::steady_clock::now();
 
-  std::thread daemon_thread([&]() {
+  std::thread daemon_thread([&] {
     holonightd::Daemon daemon{config, logger, db_path, false};
     daemon.run(stop, holonightd::RunMode::Loop);
   });

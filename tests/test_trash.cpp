@@ -79,9 +79,13 @@ TEST_F(TrashTest, PolicyRoundTripAndValidation) {
   EXPECT_TRUE(loaded->enabled);
   EXPECT_EQ(loaded->retention_days, 7);
   EXPECT_EQ(loaded->nfs_shares, policy.nfs_shares);
-  for (const auto* invalid : {"enabled = true\nretention_days = 0", "enabled = true\nretention_days = 1.5",
-                              "enabled = 'true'\nretention_days = 7", "enabled = true\nretention_days = 366",
-                              "enabled = true\nretention_days = 7\nnfs_shares = [false]"}) {
+  for (const auto* invalid : {
+           "enabled = true\nretention_days = 0",
+           "enabled = true\nretention_days = 1.5",
+           "enabled = 'true'\nretention_days = 7",
+           "enabled = true\nretention_days = 366",
+           "enabled = true\nretention_days = 7\nnfs_shares = [false]",
+       }) {
     std::ofstream(path) << invalid;
     EXPECT_FALSE(trash::readPolicy(path));
   }
