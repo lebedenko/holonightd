@@ -30,10 +30,18 @@ task install:local
 ```
 
 ### Enabling systemd User Service
+
+The HoloNight source installer places the unit in `/usr/lib/systemd/user/`.
+After installation or upgrade, reload your user manager and enable the service
+for each account that should run it.
+
 ```bash
 # Reload user systemd daemon and enable holonight-agentd
 systemctl --user daemon-reload
 systemctl --user enable --now holonight-agentd.service
+
+# Show the unit and any drop-ins resolved by the user manager
+systemctl --user cat holonight-agentd.service
 
 # Check service status
 systemctl --user status holonight-agentd.service

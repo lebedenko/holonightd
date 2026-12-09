@@ -1,7 +1,7 @@
 [Unit]
 Description=HoloNight AI Agent Activity & Notification Daemon
 Documentation=file:///usr/share/doc/holonight/holonight-agentd.md
-PartOf=holonight-services.target
+@AGENT_SUITE_PART_OF@
 
 [Service]
 Type=simple

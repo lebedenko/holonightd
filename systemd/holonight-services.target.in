@@ -1,6 +1,6 @@
 [Unit]
 Description=HoloNight Background Services Suite
-Wants=holonight-agentd.service holonight-healthd.service
+Wants=@SUITE_SERVICES@
 
 [Install]
 WantedBy=default.target

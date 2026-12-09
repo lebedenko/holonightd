@@ -129,8 +129,14 @@ endif()
 
 if(CMAKE_INSTALL_PREFIX STREQUAL "/usr" OR CMAKE_INSTALL_PREFIX STREQUAL "/usr/local")
   set(SYSTEMD_WANTED_BY "multi-user.target")
+  set(AGENT_UNIT_DIR "lib/systemd/user")
+  set(AGENT_SUITE_PART_OF "")
+  set(SUITE_SERVICES "holonight-healthd.service")
 else()
   set(SYSTEMD_WANTED_BY "default.target")
+  set(AGENT_UNIT_DIR "share/systemd/user")
+  set(AGENT_SUITE_PART_OF "PartOf=holonight-services.target")
+  set(SUITE_SERVICES "holonight-agentd.service holonight-healthd.service")
 endif()
 
 configure_file(
@@ -151,6 +157,8 @@ configure_file(
   @ONLY
 )
 
+configure_file(systemd/holonight-services.target.in systemd/holonight-services.target @ONLY)
+
 if(NOT DEFINED SYSTEMD_UNIT_DIR)
   if(CMAKE_INSTALL_PREFIX STREQUAL "/usr" OR CMAKE_INSTALL_PREFIX STREQUAL "/usr/local")
     if(PKG_CONFIG_FOUND)
@@ -169,10 +177,12 @@ endif()
 
 install(FILES
           ${CMAKE_CURRENT_BINARY_DIR}/data/holonightd.service
-          ${CMAKE_CURRENT_BINARY_DIR}/systemd/holonight-agentd.service
           ${CMAKE_CURRENT_BINARY_DIR}/systemd/holonight-healthd.service
-          ${CMAKE_CURRENT_SOURCE_DIR}/systemd/holonight-services.target
+          ${CMAKE_CURRENT_BINARY_DIR}/systemd/holonight-services.target
         DESTINATION ${SYSTEMD_UNIT_DIR})
+
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/systemd/holonight-agentd.service
+        DESTINATION ${AGENT_UNIT_DIR})
 
 # ============================================================
 # Format & Tidy Targets
