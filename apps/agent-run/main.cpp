@@ -96,6 +96,10 @@ int main(int argc, char** argv) {
     return 1;
   }
   if (child_pid == 0) {
+    if (setenv("HOLONIGHT_AGENT_SESSION_ID", session_id.c_str(), 1) != 0) {
+      std::perror("setenv failed");
+      _exit(1);
+    }
     // Child process: execute agent command
     std::vector<char*> exec_args;
     for (std::size_t i = 1; i < args.size(); ++i) {

@@ -54,7 +54,7 @@ The shell would then provide identical behavior for every agent:
 
 * consistent desktop notification titles;
 * provider icon and project name;
-* “Open terminal” action;
+* toast body click to focus an associated terminal;
 * persistent attention indicator in the top bar;
 * optional session list popup;
 * notification replacement instead of generating a new notification for every state transition.
@@ -67,8 +67,6 @@ Approval required
 
 Kiro wants to execute:
   cmake --build build
-
-[Open terminal] [Dismiss]
 ```
 
 ## What each CLI can provide
@@ -290,7 +288,7 @@ hn-agent-run antigravity
 * restore the normal title on exit;
 * report crashes and cancellation.
 
-This also enables the notification’s **Open terminal** button to focus the precise Hyprland window rather than merely launching another terminal.
+The launcher passes the registered session ID to hooks through `HOLONIGHT_AGENT_SESSION_ID`. Clicking the toast body requests focus for the associated terminal. The × dismisses the toast.
 
 ## D-Bus interface
 

@@ -141,7 +141,7 @@ NotificationBridge::~NotificationBridge() {
 }
 
 void NotificationBridge::handleAction(std::uint32_t notification_id, std::string_view action_key) {
-  if (action_key != "open") {
+  if (action_key != "default") {
     return;
   }
   const auto descriptor = bindings_.consume(notification_id);
@@ -223,14 +223,10 @@ std::uint32_t NotificationBridge::sendNotification(const AgentSession& session, 
                         body.c_str());
 
   sd_bus_message_open_container(msg_ptr, 'a', "s");
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-  sd_bus_message_append(msg_ptr, "s", "open");
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-  sd_bus_message_append(msg_ptr, "s", "Open terminal");
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-  sd_bus_message_append(msg_ptr, "s", "dismiss");
-  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
-  sd_bus_message_append(msg_ptr, "s", "Dismiss");
+  if (session.activation.has_value()) {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+    sd_bus_message_append(msg_ptr, "ss", "default", "Focus terminal");
+  }
   sd_bus_message_close_container(msg_ptr);
 
   sd_bus_message_open_container(msg_ptr, 'a', "{sv}");

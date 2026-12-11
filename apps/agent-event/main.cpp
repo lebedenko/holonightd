@@ -5,6 +5,7 @@
 #include "holonightd/agentd/AgentActivity.h"
 #include "holonightd/agentd/ProviderNormalizer.h"
 
+#include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -55,8 +56,15 @@ int main(int argc, char** argv) {
   stream << std::cin.rdbuf();
   std::string stdin_content = stream.str();
 
-  holonightd::agent::AgentEvent event =
-      holonightd::agent::NormalizerFactory::normalize(provider, stdin_content, session_id);
+  holonightd::agent::AgentEvent event = holonightd::agent::NormalizerFactory::normalize(provider, stdin_content, {});
+  if (session_id.empty()) {
+    if (const char* inherited_id = std::getenv("HOLONIGHT_AGENT_SESSION_ID"); inherited_id != nullptr) {
+      session_id = inherited_id;
+    }
+  }
+  if (!session_id.empty()) {
+    event.session_id = session_id;
+  }
 
   if (cwd.empty() && event.project_path.empty()) {
     std::error_code err_code;

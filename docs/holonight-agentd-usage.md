@@ -51,13 +51,13 @@ systemctl --user status holonight-agentd.service
 
 ## 3. Dynamic Terminal Titles & Launcher (`hn-agent-run`)
 
-Instead of invoking CLI agents directly, wrap them with `hn-agent-run`.
+Launch each agent with `hn-agent-run` so its hooks inherit the registered terminal session ID. Click the toast body to focus that terminal, including when it is on another Hyprland workspace. Click × to dismiss while keeping your current focus. Without a registered terminal association, the body also dismisses the toast.
 
 ### Basic Usage
 ```bash
 hn-agent-run claude
 hn-agent-run codex
-hn-agent-run kiro
+hn-agent-run kiro-cli
 hn-agent-run agy
 ```
 
@@ -67,7 +67,7 @@ Add the following aliases to `~/.zshrc` or `~/.bashrc`:
 ```bash
 alias claude="hn-agent-run claude"
 alias codex="hn-agent-run codex"
-alias kiro="hn-agent-run kiro"
+alias kiro-cli="hn-agent-run kiro-cli"
 alias agy="hn-agent-run agy"
 ```
 
@@ -75,15 +75,18 @@ alias agy="hn-agent-run agy"
 
 ## 4. Agent Lifecycle Hook Configuration
 
-### A. Claude Code Configuration (`~/.claude.json`)
-Add `Notification` and `Stop` hooks in `~/.claude.json` to automatically forward turn status and approval prompts to `holonight-agentd`:
+Keep `holonight-agent-event` on the agent's `PATH`. Merge the examples into your existing hook configuration. The event command uses a nonempty `--session-id` first, then the inherited `HOLONIGHT_AGENT_SESSION_ID`, then the ID in the hook payload.
+
+### A. Claude Code
+
+Add the following hooks to `~/.claude/settings.json` to forward completion and attention events.
 
 ```json
 {
   "hooks": {
     "Notification": [
       {
-        "matcher": "",
+        "matcher": "permission_prompt|idle_prompt",
         "hooks": [
           {
             "type": "command",
@@ -107,8 +110,9 @@ Add `Notification` and `Stop` hooks in `~/.claude.json` to automatically forward
 }
 ```
 
-### B. Kiro CLI Configuration (`~/.kiro/hooks/holonight.json`)
-Create a global hook definition in `~/.kiro/hooks/holonight.json`:
+### B. Kiro CLI
+
+For Kiro CLI V3, create `~/.kiro/hooks/holonight.json`. See the [Kiro hook trigger reference](https://kiro.dev/docs/hooks/types/).
 
 ```json
 {
@@ -116,7 +120,7 @@ Create a global hook definition in `~/.kiro/hooks/holonight.json`:
   "hooks": [
     {
       "name": "holonight-turn-complete",
-      "trigger": "AgentTurnComplete",
+      "trigger": "Stop",
       "action": {
         "type": "command",
         "command": "holonight-agent-event --provider kiro --event completed"
@@ -127,19 +131,42 @@ Create a global hook definition in `~/.kiro/hooks/holonight.json`:
 }
 ```
 
-### C. Codex Lifecycle Hooks
-Register a Codex command hook to notify `holonight-agent-event` on turn completion:
+### C. Codex
 
-```bash
-codex hook --command "holonight-agent-event --provider codex"
+Add this to `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json` when set), then review and trust the command with `/hooks` in Codex. See the [Codex hook reference](https://learn.chatgpt.com/docs/hooks).
+
+```json
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "holonight-agent-event --provider codex --event completed && echo '{}'"
+          }
+        ]
+      }
+    ]
+  }
+}
 ```
 
-### D. Antigravity CLI / Custom Pipe Ingestion
-Piping custom or machine-readable event JSON to `holonight-agent-event`:
+### D. Antigravity CLI
 
-```bash
-echo '{"session_id":"sess-101","cwd":"/home/user/project","title":"Approval Required","message":"Execute command: cmake --build build","notification_type":"permission_prompt"}' | \
-  holonight-agent-event --provider antigravity
+Add a hook group to `~/.gemini/config/hooks.json` and use `/hooks` in `agy` to verify it is active. See the [Antigravity hook reference](https://antigravity.google/docs/hooks/).
+
+```json
+{
+  "holonight": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "holonight-agent-event --provider antigravity --event completed && echo '{\"decision\":\"stop\"}'"
+      }
+    ]
+  }
+}
 ```
 
 ---

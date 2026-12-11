@@ -81,6 +81,7 @@ TEST(ProviderNormalizerTest, ParsesClaudeNotification) {
     "cwd": "/home/user/work",
     "title": "Permission needed",
     "message": "Claude wants to run git status",
+    "hook_event_name": "Notification",
     "notification_type": "permission_prompt"
   })";
 
@@ -106,6 +107,13 @@ TEST(ProviderNormalizerTest, ParsesCodexStopEvent) {
   EXPECT_EQ(agent_event.session_id, "codex-99");
   EXPECT_EQ(agent_event.state, AgentState::Completed);
   EXPECT_EQ(agent_event.title, "Task completed");
+}
+
+TEST(ProviderNormalizerTest, UsesAntigravityConversationId) {
+  const AgentEvent event = NormalizerFactory::normalize(
+      "antigravity", R"({"conversationId":"agy-123","hookEventName":"Stop","cwd":"/repo"})");
+  EXPECT_EQ(event.session_id, "agy-123");
+  EXPECT_EQ(event.project_path, "/repo");
 }
 
 TEST(ProviderNormalizerTest, ParsesKiroTurnComplete) {
@@ -212,7 +220,7 @@ TEST(NotificationActionBindingsTest, PrunesExpiredAndCapsCapacity) {
   EXPECT_EQ(bindings.size(), 0U);
 }
 
-TEST(NotificationBridgeTest, RoutesOnlyOpenAndConsumesBindingBeforeActivation) {
+TEST(NotificationBridgeTest, RoutesOnlyDefaultAndConsumesBindingBeforeActivation) {
   FakeActivationClient client;
 #ifdef HOLONIGHTD_HAS_SYSTEMD
   NotificationBridge bridge(nullptr, client);
@@ -221,15 +229,16 @@ TEST(NotificationBridgeTest, RoutesOnlyOpenAndConsumesBindingBeforeActivation) {
 #endif
   bridge.bindNotification(0, 42, ActivationDescriptor{.process_lineage = {30, 20, 1}, .title_hint = "terminal"});
   bridge.handleAction(42, "dismiss");
+  bridge.handleAction(42, "open");
   EXPECT_TRUE(client.calls.empty());
-  bridge.handleAction(42, "open");
+  bridge.handleAction(42, "default");
   ASSERT_EQ(client.calls.size(), 1U);
-  bridge.handleAction(42, "open");
+  bridge.handleAction(42, "default");
   EXPECT_EQ(client.calls.size(), 1U);
 
   bridge.bindNotification(0, 43, ActivationDescriptor{.process_lineage = {30}, .title_hint = {}});
   bridge.handleClosed(43);
-  bridge.handleAction(43, "open");
+  bridge.handleAction(43, "default");
   EXPECT_EQ(client.calls.size(), 1U);
 }
 

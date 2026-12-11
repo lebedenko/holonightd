@@ -43,7 +43,7 @@ AgentEvent ClaudeNormalizer::normalize(std::string_view raw_json_or_text, std::s
 
     std::string ntype;
     extractJsonStringField(parsed_json, "hook_event_name", ntype);
-    if (ntype.empty()) {
+    if (ntype.empty() || ntype == "Notification") {
       extractJsonStringField(parsed_json, "notification_type", ntype);
     }
     if (ntype.empty()) {
@@ -165,6 +165,9 @@ AgentEvent AntigravityNormalizer::normalize(std::string_view raw_json_or_text,
     auto parsed_json = nlohmann::json::parse(raw_json_or_text);
 
     extractJsonStringField(parsed_json, "session_id", event.session_id);
+    if (event.session_id.empty()) {
+      extractJsonStringField(parsed_json, "conversationId", event.session_id);
+    }
     extractJsonStringField(parsed_json, "cwd", event.project_path);
 
     if (parsed_json.contains("state") && parsed_json["state"].is_string()) {
