@@ -17,21 +17,25 @@ system_units = prefix / 'lib/systemd/system'
 user_units = prefix / ('share/systemd/user' if args.local else 'lib/systemd/user')
 suite_units = user_units if args.local else system_units
 agent_service = 'holonight-agentd.service'
+health_service = 'holonight-healthd.service'
 suite_target = 'holonight-services.target'
 
 agent = user_units / agent_service
-assert agent.is_file() and not agent.is_symlink(), agent
-assert f'ExecStart={args.install_prefix}/bin/holonight-agentd' in agent.read_text().splitlines(), agent
-assert (prefix / 'bin/holonight-agentd').is_file()
+health = suite_units / health_service
+for unit, binary_name in ((agent, 'holonight-agentd'), (health, 'holonight-healthd')):
+    assert unit.is_file() and not unit.is_symlink(), unit
+    assert f'ExecStart={args.install_prefix}/bin/{binary_name}' in unit.read_text().splitlines(), unit
+    binary = prefix / 'bin' / binary_name
+    assert binary.is_file() and os.access(binary, os.X_OK), binary
 assert not (system_units / agent_service).exists()
 assert not any(path.is_symlink() for path in args.stage.rglob(agent_service))
 
-for name in ('holonightd.service', 'holonight-healthd.service', suite_target):
-    assert (suite_units / name).is_file(), name
+for legacy in args.stage.rglob('holonightd.service'):
+    raise AssertionError(f'Obsolete unit in staged install: {legacy}')
 suite_members = 'holonight-agentd.service holonight-healthd.service' if args.local else 'holonight-healthd.service'
 assert f'Wants={suite_members}' in (suite_units / suite_target).read_text().splitlines()
 part_of_suite = f'PartOf={suite_target}'
-assert part_of_suite in (suite_units / 'holonight-healthd.service').read_text().splitlines()
+assert part_of_suite in health.read_text().splitlines()
 assert (part_of_suite in agent.read_text().splitlines()) == args.local
 
 if args.local:
@@ -47,7 +51,7 @@ for name in ('holonight-healthd', 'holonight-agentd', 'holonight-agent-event', '
 assert (prefix / 'etc/holonight/holonightd.conf.example').is_file()
 with tempfile.TemporaryDirectory() as temporary:
     env = dict(os.environ, HOME=temporary, XDG_STATE_HOME=temporary, XDG_CONFIG_HOME=temporary,
-               XDG_RUNTIME_DIR=temporary, DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent')
+               XDG_DATA_HOME=temporary, XDG_RUNTIME_DIR=temporary, DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent')
     subprocess.run([prefix / 'bin/holonight-healthd', '--help'], cwd=temporary, env=env, check=True)
     subprocess.run([prefix / 'bin/holonight-agent-event', '--help'], cwd=temporary, env=env, check=True)
     fixture = Path(temporary) / 'fixture.toml'

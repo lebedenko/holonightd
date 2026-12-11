@@ -140,12 +140,6 @@ else()
 endif()
 
 configure_file(
-  ${CMAKE_CURRENT_SOURCE_DIR}/data/holonightd.service.in
-  ${CMAKE_CURRENT_BINARY_DIR}/data/holonightd.service
-  @ONLY
-)
-
-configure_file(
   ${CMAKE_CURRENT_SOURCE_DIR}/systemd/holonight-agentd.service.in
   ${CMAKE_CURRENT_BINARY_DIR}/systemd/holonight-agentd.service
   @ONLY
@@ -176,7 +170,6 @@ if(NOT DEFINED SYSTEMD_UNIT_DIR)
 endif()
 
 install(FILES
-          ${CMAKE_CURRENT_BINARY_DIR}/data/holonightd.service
           ${CMAKE_CURRENT_BINARY_DIR}/systemd/holonight-healthd.service
           ${CMAKE_CURRENT_BINARY_DIR}/systemd/holonight-services.target
         DESTINATION ${SYSTEMD_UNIT_DIR})
