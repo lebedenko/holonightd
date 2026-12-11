@@ -5,8 +5,8 @@ PartOf=holonight-services.target
 
 [Service]
 Type=simple
-ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/holonight-healthd
-Restart=on-failure
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/holonight-healthd@HEALTHD_CONFIG_ARGUMENT@
+@HEALTHD_STATE_SETTINGS@Restart=on-failure
 RestartSec=5s
 Slice=system.slice
 

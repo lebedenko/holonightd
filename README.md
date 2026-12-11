@@ -23,6 +23,27 @@ task run
 
 Without `--once`, the daemon loops until it receives `SIGINT` or `SIGTERM`.
 
+### System service
+
+The system unit installed under `/usr` reads `/usr/share/holonight/healthd.toml` and
+works in `/var/lib/holonight-healthd`. Every 300 seconds it scans that directory,
+records observations in `events.db`, and runs no shell commands.
+
+To use an administrator-owned configuration, copy the packaged TOML to
+`/etc/holonight/healthd.toml` and set `[database]` `path` explicitly, for example
+`path = "/var/lib/holonight-healthd/events.db"`. Use
+`sudo systemctl edit holonight-healthd.service` to add a drop-in:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/bin/holonight-healthd --config /etc/holonight/healthd.toml
+```
+
+Review any existing drop-ins before editing, then restart the service to apply the
+configuration. Package upgrades preserve drop-ins and leave existing databases in place.
+To continue using an existing database, specify its absolute path in the custom TOML.
+
 ## Test, Format, Lint
 
 ```sh

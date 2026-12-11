@@ -1,0 +1,7 @@
+[general]
+interval_seconds = 300
+scan_root = "."
+commands = []
+
+[database]
+path = "events.db"
