@@ -4,6 +4,7 @@
 
 #include "holonightd/PacmanCollector.h"
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -78,25 +79,18 @@ TEST_F(PacmanCollectorTestFixture, DetectsKernelMismatchWhenModulesMissing) {
   EXPECT_EQ(events[0].severity, Severity::Warning);
 }
 
-TEST_F(PacmanCollectorTestFixture, DetectsStaleDatabaseLock) {
-  writeOsRelease("6.10.2-arch1-1");
-  std::filesystem::create_directories(test_root_ / "usr/lib/modules/6.10.2-arch1-1");
+TEST_F(PacmanCollectorTestFixture, WarnsForAgedUnownedLock) {
+  const auto lock = test_root_ / "var/lib/pacman/db.lck";
+  std::ofstream{lock};
+  PacmanCollector collector({.sys_root = test_root_});
 
-  // Create a lock file with PID 999999 (dead process)
-  {
-    std::ofstream lock(test_root_ / "var/lib/pacman/db.lck");
-    lock << "999999\n";
-  }
+  EXPECT_TRUE(collector.collectMetrics().lock.exists);
+  EXPECT_TRUE(collector.collect().empty());
 
-  PacmanCollectorOptions options;
-  options.sys_root = test_root_;
-  PacmanCollector collector(options);
-
+  std::filesystem::last_write_time(lock, std::filesystem::file_time_type::clock::now() - std::chrono::minutes{6});
   const auto metrics = collector.collectMetrics();
-  EXPECT_TRUE(metrics.lock.exists);
-  EXPECT_FALSE(metrics.lock.is_active);
-  EXPECT_EQ(metrics.lock.pid.value_or(0), 999999);
-  EXPECT_EQ(metrics.lock.invalid_reason, "process_dead");
+  EXPECT_TRUE(metrics.lock.is_stale);
+  EXPECT_FALSE(metrics.lock.pid.has_value());
 
   const auto events = collector.collect();
   ASSERT_EQ(events.size(), 1U);
@@ -104,36 +98,44 @@ TEST_F(PacmanCollectorTestFixture, DetectsStaleDatabaseLock) {
   EXPECT_EQ(events[0].severity, Severity::Warning);
 }
 
-TEST_F(PacmanCollectorTestFixture, DetectsActiveDatabaseLock) {
-  writeOsRelease("6.10.2-arch1-1");
-  std::filesystem::create_directories(test_root_ / "usr/lib/modules/6.10.2-arch1-1");
-
-  // Create mock proc directory for PID 1234
+TEST_F(PacmanCollectorTestFixture, DetectsEmptyHeldLockAtAnyAge) {
   const auto mock_proc = test_root_ / "proc/1234";
-  std::filesystem::create_directories(mock_proc);
-  {
-    std::ofstream comm(mock_proc / "comm");
-    comm << "pacman\n";
-  }
+  std::filesystem::create_directories(mock_proc / "fd");
+  std::ofstream(mock_proc / "comm") << "pacman\n";
+  const auto lock = test_root_ / "var/lib/pacman/db.lck";
+  std::ofstream held_lock(lock);
+  // Model a procfd target with a different name but the same device and inode.
+  std::filesystem::create_hard_link(lock, mock_proc / "fd/3");
 
-  // Create lock file pointing to 1234
-  {
-    std::ofstream lock(test_root_ / "var/lib/pacman/db.lck");
-    lock << "1234\n";
-  }
+  PacmanCollector collector({.sys_root = test_root_});
+  EXPECT_TRUE(collector.collectMetrics().lock.is_active);
 
-  PacmanCollectorOptions options;
-  options.sys_root = test_root_;
-  PacmanCollector collector(options);
-
+  std::filesystem::last_write_time(lock, std::filesystem::file_time_type::clock::now() - std::chrono::minutes{6});
   const auto metrics = collector.collectMetrics();
-  EXPECT_TRUE(metrics.lock.exists);
   EXPECT_TRUE(metrics.lock.is_active);
-  EXPECT_EQ(metrics.lock.pid.value_or(0), 1234);
+  EXPECT_FALSE(metrics.lock.is_stale);
+  EXPECT_EQ(metrics.lock.pid, 1234);
+  EXPECT_EQ(metrics.lock.process_name, "pacman");
   const auto events = collector.collect();
   ASSERT_EQ(events.size(), 1U);
   EXPECT_EQ(events[0].signal, "pacman.active_lock");
   EXPECT_EQ(events[0].severity, Severity::Info);
+}
+
+TEST_F(PacmanCollectorTestFixture, IncompleteDescriptorScanDoesNotWarn) {
+  const auto lock = test_root_ / "var/lib/pacman/db.lck";
+  std::ofstream{lock};
+  std::filesystem::last_write_time(lock, std::filesystem::file_time_type::clock::now() - std::chrono::minutes{6});
+  const auto descriptors = test_root_ / "proc/1234/fd";
+  std::filesystem::create_directories(descriptors);
+  std::filesystem::create_symlink(test_root_ / "vanished-target", descriptors / "3");
+
+  PacmanCollector collector({.sys_root = test_root_});
+  EXPECT_TRUE(collector.collect().empty());
+
+  std::filesystem::permissions(descriptors, std::filesystem::perms::none);
+  EXPECT_TRUE(collector.collect().empty());
+  std::filesystem::permissions(descriptors, std::filesystem::perms::owner_all);
 }
 
 TEST_F(PacmanCollectorTestFixture, DetectsOrphanPacnewAndPacsaveFiles) {

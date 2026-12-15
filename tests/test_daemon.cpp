@@ -53,6 +53,24 @@ TEST(DaemonTest, InitializesEventStoreAndPersistsEventsOnIteration) {
   std::filesystem::remove(db_path);
 }
 
+TEST(DaemonTest, LogsMountUsageAndAvailableCapacityForBothStorageResources) {
+  holonightd::Config config;
+  config.scan_root = "/proc/self/attr";
+  config.storage_mount_points = {"/"};
+  config.storage_warning_threshold = 0;
+  std::ostringstream output;
+  holonightd::Daemon daemon{config, holonightd::Logger{output}, ":memory:", false};
+  std::atomic_bool stop{true};
+  daemon.run(stop, holonightd::RunMode::Once);
+
+  const auto journal = output.str();
+  EXPECT_NE(journal.find("rule=RULE-STORAGE-001"), std::string::npos);
+  EXPECT_NE(journal.find("mount=\"/\" resource=blocks used="), std::string::npos);
+  EXPECT_NE(journal.find("% available_bytes="), std::string::npos);
+  EXPECT_NE(journal.find("mount=\"/\" resource=inodes used="), std::string::npos);
+  EXPECT_NE(journal.find("% free_inodes="), std::string::npos);
+}
+
 TEST(DaemonTest, PrunesOldEventsOnIteration) {
   const auto db_path = std::filesystem::temp_directory_path() / "test_daemon_events_prune.db";
   std::filesystem::remove(db_path);

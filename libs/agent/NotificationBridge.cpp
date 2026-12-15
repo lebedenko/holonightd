@@ -58,7 +58,7 @@ std::string resolveProviderIcon(const std::string& provider) {
   }
 
   if (provider == "claude") {
-    return "claude-code";
+    return HOLONIGHT_AGENT_ASSET_DIR "/claude-code.svg";
   }
   if (provider == "kiro") {
     return "kiro";

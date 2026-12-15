@@ -29,6 +29,12 @@ The system unit installed under `/usr` reads `/usr/share/holonight/healthd.toml`
 works in `/var/lib/holonight-healthd`. Every 300 seconds it scans that directory,
 records observations in `events.db`, and runs no shell commands.
 
+Storage pressure diagnostics identify the mount, block or inode usage percentage,
+and available bytes or free inodes. The default thresholds are 85% for warnings
+and 95% for critical observations. Pacman database locks are reported as stale
+only after five minutes and a complete Linux process descriptor scan that finds
+no open handle to the same file.
+
 To use an administrator-owned configuration, copy the packaged TOML to
 `/etc/holonight/healthd.toml` and set `[database]` `path` explicitly, for example
 `path = "/var/lib/holonight-healthd/events.db"`. Use

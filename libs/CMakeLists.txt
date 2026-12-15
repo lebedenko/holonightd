@@ -110,6 +110,8 @@ target_include_directories(holonight_agent
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/../include
 )
+target_compile_definitions(holonight_agent PRIVATE
+    HOLONIGHT_AGENT_ASSET_DIR="${CMAKE_INSTALL_FULL_DATADIR}/holonight/agentd")
 target_link_libraries(holonight_agent
     PUBLIC
         nlohmann_json::nlohmann_json

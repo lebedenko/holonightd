@@ -18,3 +18,6 @@ endif()
 
 install(TARGETS holonight-agentd
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+
+install(FILES "${PROJECT_SOURCE_DIR}/assets/agents-icons/claude-code.svg"
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/holonight/agentd")

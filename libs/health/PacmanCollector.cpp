@@ -22,17 +22,41 @@
 // NOLINTEND
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
+#include <ctime>
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <sys/stat.h>
 #include <system_error>
 #include <utility>
 
 namespace holonightd {
 
 namespace {
+
+std::optional<bool> processHoldsLock(const std::filesystem::path& process, const struct stat& lock) {
+  std::error_code error;
+  bool complete = true;
+  const std::filesystem::directory_iterator end;
+  for (std::filesystem::directory_iterator descriptor(process / "fd", error); !error && descriptor != end;
+       descriptor.increment(error)) {
+    struct stat target{};
+    if (stat(descriptor->path().c_str(), &target) != 0) {
+      complete = false;
+    } else if (target.st_dev == lock.st_dev && target.st_ino == lock.st_ino) {
+      return true;
+    }
+  }
+  if (!complete || error) {
+    return std::nullopt;
+  }
+  return false;
+}
+
 using nlohmann::json;
 
 std::optional<std::string> readOsReleaseKernel(const std::filesystem::path& osrelease_path) {
@@ -122,7 +146,7 @@ std::vector<ObservationEvent> PacmanCollector::collect() const noexcept {
       events.push_back(std::move(event));
     }
 
-    if (metrics.lock.exists) {
+    if (metrics.lock.is_active || metrics.lock.is_stale) {
       ObservationEvent event;
       event.source = "pacman_collector";
       event.category = "package";
@@ -148,7 +172,7 @@ std::vector<ObservationEvent> PacmanCollector::collect() const noexcept {
 
         json attr = {
             {"pid", metrics.lock.pid.value_or(0)},
-            {"reason", metrics.lock.invalid_reason},
+            {"reason", "no_open_descriptor"},
         };
         if (metrics.lock.lock_age_seconds.has_value()) {
           attr["lock_age_seconds"] = *metrics.lock.lock_age_seconds;
@@ -243,67 +267,62 @@ void PacmanCollector::evaluateKernelState(PacmanCollectorMetrics& metrics) const
 }
 
 void PacmanCollector::evaluateLockState(PacmanCollectorMetrics& metrics) const {
-  std::error_code fs_error;
+  constexpr auto kMinimumStaleAge = std::chrono::minutes{5};
   const auto lock_path = resolvePath(options_.db_path) / "db.lck";
-
-  if (!std::filesystem::exists(lock_path, fs_error)) {
-    metrics.lock.exists = false;
+  struct stat initial{};
+  if (lstat(lock_path.c_str(), &initial) != 0 || !S_ISREG(initial.st_mode)) {
     return;
   }
-
   metrics.lock.exists = true;
+  const auto age = std::chrono::system_clock::now() - std::chrono::system_clock::from_time_t(initial.st_mtim.tv_sec) -
+                   std::chrono::nanoseconds{initial.st_mtim.tv_nsec};
+  if (age >= std::chrono::seconds::zero()) {
+    metrics.lock.lock_age_seconds =
+        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(age).count());
+  }
 
-  // Measure file age
-  const auto ftime = std::filesystem::last_write_time(lock_path, fs_error);
-  if (!fs_error) {
-    const auto s_ftime = std::chrono::time_point_cast<std::chrono::seconds>(ftime);
-    const auto s_now =
-        std::chrono::time_point_cast<std::chrono::seconds>(std::filesystem::file_time_type::clock::now());
-    if (s_now >= s_ftime) {
-      metrics.lock.lock_age_seconds = static_cast<std::uint64_t>((s_now - s_ftime).count());
+  std::error_code error;
+  bool complete = true;
+  std::optional<int32_t> owner;
+  const std::filesystem::directory_iterator end;
+  for (std::filesystem::directory_iterator process(resolvePath("proc"), error); !error && process != end;
+       process.increment(error)) {
+    const auto name = process->path().filename().string();
+    int32_t pid = 0;
+    const auto* name_end = std::to_address(name.cend());
+    const auto parsed = std::from_chars(name.data(), name_end, pid);
+    if (parsed.ec != std::errc{} || parsed.ptr != name_end || pid <= 0) {
+      continue;
+    }
+
+    const auto holds_lock = processHoldsLock(process->path(), initial);
+    if (holds_lock.value_or(false)) {
+      owner = pid;
+    }
+    complete = complete && holds_lock.has_value();
+    if (owner.has_value()) {
+      break;
     }
   }
 
-  // Parse PID
-  std::ifstream lock_stream(lock_path);
-  std::string pid_str;
-  if (!(lock_stream >> pid_str) || pid_str.empty()) {
-    metrics.lock.invalid_reason = "empty_or_unreadable_lock";
-    metrics.lock.is_active = false;
+  // Re-read the path after the scan. Check ctime as well as identity to reject
+  // replacements that reused the inode and locks modified during the scan.
+  struct stat current{};
+  if (lstat(lock_path.c_str(), &current) != 0 || current.st_dev != initial.st_dev || current.st_ino != initial.st_ino ||
+      current.st_ctim.tv_sec != initial.st_ctim.tv_sec || current.st_ctim.tv_nsec != initial.st_ctim.tv_nsec) {
     return;
   }
 
-  int32_t parsed_pid = 0;
-  try {
-    parsed_pid = std::stoi(pid_str);
-    metrics.lock.pid = parsed_pid;
-  } catch (...) {
-    metrics.lock.invalid_reason = "invalid_pid";
-    metrics.lock.is_active = false;
-    return;
-  }
-
-  if (parsed_pid <= 0) {
-    metrics.lock.invalid_reason = "invalid_pid";
-    metrics.lock.is_active = false;
-    return;
-  }
-
-  // Check PID in proc
-  const auto proc_dir = resolvePath("proc") / std::to_string(parsed_pid);
-  if (std::filesystem::exists(proc_dir, fs_error) && std::filesystem::is_directory(proc_dir, fs_error)) {
+  if (owner.has_value()) {
     metrics.lock.is_active = true;
-    const auto comm_path = proc_dir / "comm";
-    if (std::filesystem::exists(comm_path, fs_error)) {
-      std::ifstream comm_stream(comm_path);
-      std::string proc_name;
-      if (comm_stream >> proc_name && !proc_name.empty()) {
-        metrics.lock.process_name = proc_name;
-      }
+    metrics.lock.pid = owner;
+    std::ifstream comm(resolvePath("proc") / std::to_string(*owner) / "comm");
+    std::string process_name;
+    if (std::getline(comm, process_name) && !process_name.empty()) {
+      metrics.lock.process_name = std::move(process_name);
     }
   } else {
-    metrics.lock.is_active = false;
-    metrics.lock.invalid_reason = "process_dead";
+    metrics.lock.is_stale = complete && !error && age >= kMinimumStaleAge;
   }
 }
 

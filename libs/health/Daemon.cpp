@@ -24,6 +24,7 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <nlohmann/json.hpp>
 #include <sstream>
 #include <thread>
 
@@ -71,6 +72,29 @@ void formatSingleFinding(std::ostringstream& stream, const DiagnosticFinding& fi
     }
   }
   stream << "\n";
+}
+
+std::string formatJournalFinding(const DiagnosticFinding& finding) {
+  std::ostringstream message;
+  message << "[diagnostic] rule=" << finding.rule_id << " title=" << std::quoted(finding.title)
+          << " severity=" << severityToString(finding.severity);
+  for (const auto& event : finding.matched_events) {
+    const auto* percent = std::get_if<double>(&event.value);
+    if (event.category != "storage" || percent == nullptr ||
+        (event.signal != "space_pressure" && event.signal != "inode_pressure")) {
+      continue;
+    }
+
+    const bool blocks = event.signal == "space_pressure";
+    const char* capacity_key = blocks ? "available_bytes" : "free_inodes";
+    const auto attributes = nlohmann::json::parse(event.attributes_json, nullptr, false);
+    message << " mount=" << std::quoted(event.subject) << " resource=" << (blocks ? "blocks" : "inodes")
+            << " used=" << std::fixed << std::setprecision(2) << *percent << '%';
+    if (attributes.contains(capacity_key)) {
+      message << ' ' << capacity_key << '=' << attributes[capacity_key];
+    }
+  }
+  return message.str();
 }
 
 }  // namespace
@@ -278,8 +302,7 @@ void Daemon::runIteration(const std::atomic_bool* stop_requested) {
 
   const auto findings = ruleEngine_.evaluate(events);
   for (const auto& finding : findings) {
-    logger_.info("[diagnostic] rule=" + finding.rule_id + " title=\"" + finding.title +
-                 "\" severity=" + severityToString(finding.severity));
+    logger_.info(formatJournalFinding(finding));
   }
 
   healthCheck_.run(stop_requested);

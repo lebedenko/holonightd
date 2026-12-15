@@ -57,7 +57,7 @@ struct PacmanCollectorMetrics {
     bool is_active{false};
     std::optional<std::string> process_name;
     std::optional<std::uint64_t> lock_age_seconds;
-    std::string invalid_reason;  // e.g. "invalid_pid", "process_dead"
+    bool is_stale{false};  // Aged lock with no owner after a complete descriptor scan.
   } lock;
 
   // Orphan config metrics
