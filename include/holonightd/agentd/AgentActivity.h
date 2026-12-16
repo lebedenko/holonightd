@@ -9,9 +9,18 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace holonightd::agent {
+
+struct Provider {
+  std::string id;
+  std::string name;
+  std::string icon;
+};
+[[nodiscard]] Provider providerInfo(std::string_view executable);
+[[nodiscard]] std::string preview(std::string_view message);
 
 class ActivationClient;
 class SessionRegistry;
@@ -48,6 +57,7 @@ struct AgentEvent {
   std::string message;  // Notification body / prompt snippet
   std::uint64_t timestamp_ms{0};
   nlohmann::json metadata;
+  bool recognized{false};  // Native hook type matched before any explicit CLI override.
 
   [[nodiscard]] nlohmann::json toJson() const;
   [[nodiscard]] static AgentEvent fromJson(const nlohmann::json& json_obj);

@@ -133,17 +133,27 @@ For Kiro CLI V3, create `~/.kiro/hooks/holonight.json`. See the [Kiro hook trigg
 
 ### C. Codex
 
-Add this to `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json` when set), then review and trust the command with `/hooks` in Codex. See the [Codex hook reference](https://learn.chatgpt.com/docs/hooks).
+Merge these commands into `$CODEX_HOME/hooks.json` (default `~/.codex/hooks.json`). Review and trust **both changed commands** with `/hooks` in Codex before using the wrapper. The launcher can check the file and executable but cannot verify trust. See the [Codex hook reference](https://learn.chatgpt.com/docs/hooks).
 
 ```json
 {
   "hooks": {
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ \"$HOLONIGHT_CODEX_NOTIFICATIONS\" = 1 ]; then holonight-agent-event --provider codex --event waiting_for_approval || true; fi; echo '{}'"
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "holonight-agent-event --provider codex --event completed && echo '{}'"
+            "command": "if [ \"$HOLONIGHT_CODEX_NOTIFICATIONS\" = 1 ]; then holonight-agent-event --provider codex --event completed || true; fi; echo '{}'"
           }
         ]
       }
@@ -151,6 +161,10 @@ Add this to `~/.codex/hooks.json` (or `$CODEX_HOME/hooks.json` when set), then r
   }
 }
 ```
+
+For interactive Codex with both guarded hooks, an executable event client on PATH and successful registration, `hn-agent-run` sets `HOLONIGHT_CODEX_NOTIFICATIONS=1` and passes `-c tui.notifications=false`. Direct launches, explicit notification overrides and registration failures keep Codex settings. Completion previews include up to 200 characters of the answer in desktop history. Approval previews include only the tool name.
+
+The event client writes diagnostics to stderr and reserves stdout for hook responses. Exit 0 means the daemon accepted the event. Exit 2 means invalid arguments or an unsupported event. Exit 1 indicates unavailable D-Bus support, a missing bus or daemon, timeout, rejection or a malformed reply. Keep the hook response independent of delivery success. Check `systemctl --user status holonight-agentd` and `journalctl --user -u holonight-agentd` for downstream Notify failures. If the daemon fails mid-session, restore it and relaunch the wrapper to renew registration. Native notifications remain disabled for that launch.
 
 ### D. Antigravity CLI
 

@@ -7,6 +7,7 @@ add_executable(hn-agent-run
 target_link_libraries(hn-agent-run
     PRIVATE
         nlohmann_json::nlohmann_json
+        holonight_agent
         holonightd_project_options
         holonightd_project_warnings
 )

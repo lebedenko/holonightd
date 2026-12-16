@@ -106,7 +106,7 @@ TEST(ProviderNormalizerTest, ParsesCodexStopEvent) {
   EXPECT_EQ(agent_event.provider, "codex");
   EXPECT_EQ(agent_event.session_id, "codex-99");
   EXPECT_EQ(agent_event.state, AgentState::Completed);
-  EXPECT_EQ(agent_event.title, "Task completed");
+  EXPECT_EQ(agent_event.title, "Completed");
 }
 
 TEST(ProviderNormalizerTest, UsesAntigravityConversationId) {
@@ -273,4 +273,26 @@ TEST(ShellActivationClientTest, ClassifiesAllCallOutcomes) {
             ActivationDiagnostic::MalformedReply);
   EXPECT_EQ(ShellActivationClient::classifyCallResult(-ETIMEDOUT, std::nullopt).diagnostic,
             ActivationDiagnostic::Timeout);
+}
+
+TEST(ProviderNormalizerTest, NativeCodexEvents) {
+  const auto done = NormalizerFactory::normalize(
+      "/bin/codex",
+      R"json({"hook_event_name":"Stop","last_assistant_message":"## **Done**\n- [one](url)  `two`"})json");
+  EXPECT_EQ(done.message, "Done one two");
+  EXPECT_EQ(done.state, AgentState::Completed);
+  EXPECT_TRUE(NormalizerFactory::normalize("codex", R"({"hook_event_name":"Stop"})").message.empty());
+  const auto approval = NormalizerFactory::normalize(
+      "codex", R"({"hook_event_name":"PermissionRequest","tool_name":"Bash","message":"secret"})");
+  EXPECT_EQ(approval.message, "Codex needs permission to use Bash.");
+  EXPECT_EQ(approval.title, "Approval required");
+  EXPECT_EQ(providerInfo("kiro-cli").id, "kiro");
+  EXPECT_EQ(providerInfo("agy").id, "antigravity");
+  EXPECT_EQ(providerInfo("claude-code").name, "Claude Code");
+}
+
+TEST(ProviderNormalizerTest, UnicodePreview) {
+  const std::string prefix(198, 'x');
+  EXPECT_EQ(preview(prefix + "🙂🙂"), prefix + "🙂🙂");
+  EXPECT_EQ(preview(prefix + "🙂🙂🙂"), prefix + "🙂…");
 }

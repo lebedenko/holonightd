@@ -20,4 +20,7 @@ install(TARGETS holonight-agentd
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 install(FILES "${PROJECT_SOURCE_DIR}/assets/agents-icons/claude-code.svg"
+        "${PROJECT_SOURCE_DIR}/assets/agents-icons/codex.svg"
+        "${PROJECT_SOURCE_DIR}/assets/agents-icons/kiro.svg"
+        "${PROJECT_SOURCE_DIR}/assets/agents-icons/antigravity.svg"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/holonight/agentd")

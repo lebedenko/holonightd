@@ -49,9 +49,22 @@ int main(int argc, char** argv) {
     } else if (arg == "--help") {
       printUsage(args[0]);
       return 0;
+    } else {
+      printUsage(args[0]);
+      return 2;
+    }
+    if (std::string_view(args[i]).empty()) {
+      printUsage(args[0]);
+      return 2;
     }
   }
 
+  const auto info = holonightd::agent::providerInfo(provider);
+  const auto parsed = holonightd::agent::agentStateFromString(event_type);
+  if (info.icon.empty() || (!event_type.empty() && !parsed)) {
+    std::cerr << "Unsupported provider or event\n";
+    return 2;
+  }
   std::ostringstream stream;
   stream << std::cin.rdbuf();
   std::string stdin_content = stream.str();
@@ -77,19 +90,24 @@ int main(int argc, char** argv) {
   if (!cwd.empty()) {
     event.project_path = cwd;
   }
-  if (!event_type.empty()) {
-    auto parsed = holonightd::agent::agentStateFromString(event_type);
-    if (parsed.has_value()) {
+  if (parsed) {
+    if (event.state != *parsed) {
       event.state = *parsed;
+      if (event.provider == "codex") {
+        holonightd::agent::formatCodexEvent(event);
+      }
     }
+  } else if (!event.recognized) {
+    std::cerr << "Unsupported hook event\n";
+    return 2;
   }
 
 #ifdef HOLONIGHTD_HAS_SYSTEMD
   sd_bus* bus_ptr = nullptr;
   int ret_code = sd_bus_open_user(&bus_ptr);
   if (ret_code < 0) {
-    // Graceful exit if D-Bus user bus unavailable
-    return 0;
+    std::cerr << "Cannot connect to the user D-Bus session\n";
+    return 1;
   }
   std::unique_ptr<sd_bus, void (*)(sd_bus*)> bus_guard(bus_ptr, [](sd_bus* b_handle) {
     if (b_handle != nullptr) {
@@ -97,6 +115,7 @@ int main(int argc, char** argv) {
     }
   });
 
+  sd_bus_set_method_call_timeout(bus_ptr, 1'500'000);
   sd_bus_message* reply_ptr = nullptr;
   sd_bus_error bus_error{};
 
@@ -107,15 +126,25 @@ int main(int argc, char** argv) {
                                 event.session_id.c_str(), event.provider.c_str(), event.project_path.c_str(),
                                 event_type.c_str(), state_str.c_str(), event.title.c_str(), event.message.c_str());
 
-  if (ret_code < 0) {
-    sd_bus_error_free(&bus_error);
-    return 0;  // Graceful fallback
-  }
-  if (reply_ptr != nullptr) {
-    sd_bus_message_unref(reply_ptr);
-  }
   sd_bus_error_free(&bus_error);
-#endif
-
+  std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> reply(reply_ptr, sd_bus_message_unref);
+  if (ret_code < 0) {
+    std::cerr << "holonight-agentd PublishEvent failed: " << std::strerror(-ret_code) << '\n';
+    return 1;
+  }
+  int accepted = 0;
+  if (!reply || sd_bus_message_has_signature(reply.get(), "b") <= 0 ||
+      sd_bus_message_read_basic(reply.get(), 'b', &accepted) <= 0) {
+    std::cerr << "Malformed PublishEvent reply\n";
+    return 1;
+  }
+  if (accepted == 0) {
+    std::cerr << "holonight-agentd rejected event\n";
+    return 1;
+  }
   return 0;
+#else
+  std::cerr << "Built without D-Bus support\n";
+  return 1;
+#endif
 }

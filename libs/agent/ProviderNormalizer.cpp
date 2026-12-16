@@ -5,6 +5,7 @@
 #include "holonightd/agentd/ProviderNormalizer.h"
 
 #include <chrono>
+#include <regex>
 
 namespace holonightd::agent {
 
@@ -51,16 +52,19 @@ AgentEvent ClaudeNormalizer::normalize(std::string_view raw_json_or_text, std::s
     }
 
     if (ntype == "permission_prompt" || ntype == "PermissionPrompt") {
+      event.recognized = true;
       event.state = AgentState::WaitingForApproval;
       if (event.title.empty()) {
         event.title = "Permission needed";
       }
     } else if (ntype == "idle_prompt" || ntype == "IdlePrompt") {
+      event.recognized = true;
       event.state = AgentState::WaitingForInput;
       if (event.title.empty()) {
         event.title = "Waiting for input";
       }
-    } else if (ntype == "completed" || ntype == "stop" || ntype == "AgentTurnComplete") {
+    } else if (ntype == "completed" || ntype == "stop" || ntype == "Stop" || ntype == "AgentTurnComplete") {
+      event.recognized = true;
       event.state = AgentState::Completed;
       if (event.title.empty()) {
         event.title = "Task completed";
@@ -77,39 +81,92 @@ AgentEvent ClaudeNormalizer::normalize(std::string_view raw_json_or_text, std::s
   return event;
 }
 
+std::string preview(std::string_view message) {
+  constexpr size_t limit = 200;
+  std::string result;
+  size_t count = 0;
+  size_t last = 0;
+  bool space = false;
+  for (const char character : message) {
+    const auto byte = static_cast<unsigned char>(character);
+    if (byte <= 32) {
+      space = !result.empty();
+      continue;
+    }
+    if ((byte & 0xc0U) != 0x80U) {
+      if (count + (space ? 2U : 1U) > limit) {
+        if (count == limit) {
+          result.resize(last);
+        }
+        return result + "…";
+      }
+      if (space) {
+        result += ' ';
+        ++count;
+        space = false;
+      }
+      last = result.size();
+      ++count;
+    }
+    result += character;
+  }
+  return result;
+}
+
+void formatCodexEvent(AgentEvent& event) {
+  if (event.state == AgentState::WaitingForApproval) {
+    std::string tool;
+    extractJsonStringField(event.metadata, "tool_name", tool);
+    static const std::regex name("[a-zA-Z0-9_.:-]{1,96}");
+    event.title = "Approval required";
+    event.message =
+        std::regex_match(tool, name) ? "Codex needs permission to use " + tool + "." : "Codex needs permission.";
+  } else if (event.state == AgentState::Completed) {
+    event.title = "Completed";
+    event.message.clear();
+    extractJsonStringField(event.metadata, "message", event.message);
+    extractJsonStringField(event.metadata, "last_assistant_message", event.message);
+    // Bound regex work even for large answers and pasted logs.
+    auto text = event.message.substr(0, 4096);
+    if (text.size() < event.message.size()) {
+      auto end = text.size();
+      while ((static_cast<unsigned char>(event.message[end]) & 0xc0U) == 0x80U) {
+        --end;
+      }
+      text.resize(end);
+    }
+    static const std::regex links(R"(!?\[([^\]\n]+)\]\([^\)\n]*\))");
+    static const std::regex markup(R"((^|\n)[ \t]*(#{1,6}|>|[-+*]|[0-9]+\.)[ \t]+|```[\w-]*|`|\*\*|__|~~)");
+    static const std::regex emphasis(R"((^|\s)[*_]([^*_\n]+)[*_](?=\s|[.,!?]|$))");
+    text = std::regex_replace(text, links, "$1");
+    text = std::regex_replace(text, markup, " ");
+    event.message = preview(std::regex_replace(text, emphasis, "$1$2"));
+  }
+}
+
 AgentEvent CodexNormalizer::normalize(std::string_view raw_json_or_text, std::string_view default_session_id) const {
   AgentEvent event;
   event.provider = "codex";
   event.session_id = std::string(default_session_id);
   event.timestamp_ms = currentTimestampMs();
-
-  try {
-    auto parsed_json = nlohmann::json::parse(raw_json_or_text);
-
-    extractJsonStringField(parsed_json, "session_id", event.session_id);
-    extractJsonStringField(parsed_json, "cwd", event.project_path);
-
-    if (parsed_json.contains("event") && parsed_json["event"].is_string()) {
-      std::string event_name = parsed_json["event"].get<std::string>();
-      if (event_name == "stop" || event_name == "completed") {
-        event.state = AgentState::Completed;
-        event.title = "Task completed";
-      } else if (event_name == "approval" || event_name == "pre_tool_use") {
-        event.state = AgentState::WaitingForApproval;
-        event.title = "Approval required";
-      } else if (event_name == "start") {
-        event.state = AgentState::Working;
-        event.title = "Working...";
-      }
-    }
-    extractJsonStringField(parsed_json, "message", event.message);
-    event.metadata = parsed_json;
-  } catch (const nlohmann::json::exception&) {
-    event.title = "Codex Notification";
-    event.message = std::string(raw_json_or_text);
-    event.state = AgentState::Working;
+  event.metadata = nlohmann::json::parse(raw_json_or_text, nullptr, false);
+  extractJsonStringField(event.metadata, "session_id", event.session_id);
+  extractJsonStringField(event.metadata, "cwd", event.project_path);
+  extractJsonStringField(event.metadata, "message", event.message);
+  std::string name;
+  extractJsonStringField(event.metadata, "event", name);
+  extractJsonStringField(event.metadata, "hook_event_name", name);
+  if (name == "approval" || name == "pre_tool_use") {
+    name = "PermissionRequest";
   }
-
+  if (name == "start") {
+    name = "Working";
+  }
+  if (const auto state = agentStateFromString(name)) {
+    event.recognized = true;
+    event.state = *state;
+  }
+  formatCodexEvent(event);
   return event;
 }
 
@@ -131,10 +188,12 @@ AgentEvent KiroNormalizer::normalize(std::string_view raw_json_or_text, std::str
       extractJsonStringField(parsed_json, "trigger", trig);
     }
 
-    if (trig == "AgentTurnComplete" || trig == "stop" || trig == "completed") {
+    if (trig == "AgentTurnComplete" || trig == "stop" || trig == "Stop" || trig == "completed") {
+      event.recognized = true;
       event.state = AgentState::Completed;
       event.title = "Task completed";
     } else if (trig == "ApprovalRequired" || trig == "permission_prompt") {
+      event.recognized = true;
       event.state = AgentState::WaitingForApproval;
       event.title = "Approval required";
     }
@@ -173,6 +232,7 @@ AgentEvent AntigravityNormalizer::normalize(std::string_view raw_json_or_text,
     if (parsed_json.contains("state") && parsed_json["state"].is_string()) {
       auto parsed = agentStateFromString(parsed_json["state"].get<std::string>());
       if (parsed.has_value()) {
+        event.recognized = true;
         event.state = *parsed;
       }
     }
@@ -190,6 +250,8 @@ AgentEvent AntigravityNormalizer::normalize(std::string_view raw_json_or_text,
 
 AgentEvent NormalizerFactory::normalize(std::string_view provider, std::string_view raw_json_or_text,
                                         std::string_view default_session_id) {
+  const auto info = providerInfo(provider);
+  provider = info.id;
   if (provider == "claude") {
     return ClaudeNormalizer{}.normalize(raw_json_or_text, default_session_id);
   }

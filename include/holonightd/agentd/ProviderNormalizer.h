@@ -12,6 +12,8 @@
 
 namespace holonightd::agent {
 
+void formatCodexEvent(AgentEvent& event);
+
 class ProviderNormalizer {
  public:
   ProviderNormalizer() = default;

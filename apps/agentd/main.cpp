@@ -38,6 +38,44 @@ void signalHandler(int sig) {
 }
 
 #ifdef HOLONIGHTD_HAS_SYSTEMD
+void bindSession(sd_bus* bus, const holonightd::agent::AgentSession& session, bool wait) {
+  using Client = holonightd::agent::ShellActivationClient;
+  const auto provider = holonightd::agent::providerInfo(session.provider);
+  if (!session.activation || provider.icon.empty()) {
+    return;
+  }
+  sd_bus_message* raw = nullptr;
+  if (sd_bus_message_new_method_call(bus, &raw, Client::kDestination.data(), Client::kPath.data(),
+                                     Client::kInterface.data(), "BindAgentSession") < 0) {
+    return;
+  }
+  std::unique_ptr<sd_bus_message, decltype(&sd_bus_message_unref)> request(raw, sd_bus_message_unref);
+  const auto& lineage = session.activation->process_lineage;
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+  if (sd_bus_message_append(raw, "sss", session.session_id.c_str(), provider.id.c_str(), provider.icon.c_str()) < 0 ||
+      sd_bus_message_append_array(raw, 'u', lineage.data(), lineage.size() * sizeof(uint32_t)) < 0 ||
+      sd_bus_message_append_basic(raw, 's', session.activation->title_hint.c_str()) < 0) {
+    return;
+  }
+  if (wait) {
+    (void)sd_bus_call(bus, raw, 500000, nullptr, nullptr);
+  } else {
+    sd_bus_message_set_expect_reply(raw, 0);
+    (void)sd_bus_send(bus, raw, nullptr);
+  }
+}
+
+int shellChanged(sd_bus_message* message, void* userdata, sd_bus_error* /*error*/) {
+  const char* owner = nullptr;
+  if (sd_bus_message_skip(message, "ss") > 0 && sd_bus_message_read_basic(message, 's', &owner) > 0 &&
+      ((*owner) != 0)) {
+    for (const auto& session : static_cast<AppContext*>(userdata)->registry.listSessions()) {
+      bindSession(sd_bus_message_get_bus(message), session, false);
+    }
+  }
+  return 0;
+}
+
 int methodRegisterSession(sd_bus_message* msg_ptr, void* userdata, sd_bus_error* /*ret_error*/) {
   const char* provider = nullptr;
   const char* session_id = nullptr;
@@ -61,9 +99,12 @@ int methodRegisterSession(sd_bus_message* msg_ptr, void* userdata, sd_bus_error*
 
   auto* ctx = static_cast<AppContext*>(userdata);
   std::string assigned =
-      ctx->registry.registerSession(provider != nullptr ? provider : "", session_id != nullptr ? session_id : "", pid,
-                                    cwd != nullptr ? cwd : "", meta);
+      ctx->registry.registerSession(holonightd::agent::providerInfo(provider).id,
+                                    session_id != nullptr ? session_id : "", pid, cwd != nullptr ? cwd : "", meta);
 
+  if (auto session = ctx->registry.getSession(assigned)) {
+    bindSession(sd_bus_message_get_bus(msg_ptr), *session, true);
+  }
   ctx->logger.info("Registered agent session: " + assigned + " (" + (provider != nullptr ? provider : "") + ")");
 
   sd_bus* bus_ptr = sd_bus_message_get_bus(msg_ptr);
@@ -229,6 +270,10 @@ int main(int /*argc*/, char** /*argv*/) {
     return 1;
   }
 
+  sd_bus_add_match(bus_ptr, nullptr,
+                   "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',"
+                   "member='NameOwnerChanged',arg0='org.holonight.Shell'",
+                   shellChanged, &context);
   ret_code = sd_bus_request_name(bus_ptr, "org.holonight.AgentActivity1", 0);
   if (ret_code < 0) {
     context.logger.warn("Could not request name org.holonight.AgentActivity1 on user bus: " +
@@ -248,7 +293,15 @@ int main(int /*argc*/, char** /*argv*/) {
       continue;
     }
     if (std::chrono::steady_clock::now() >= next_prune) {
+      const auto previous = context.registry.listSessions();
       context.registry.pruneStaleSessions();
+      for (const auto& session : previous) {
+        if (session.activation && !context.registry.getSession(session.session_id)) {
+          // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+          sd_bus_emit_signal(bus_ptr, "/org/holonight/AgentActivity1", "org.holonight.AgentActivity1", "SessionRemoved",
+                             "ss", session.session_id.c_str(), "Expired");
+        }
+      }
       next_prune = std::chrono::steady_clock::now() + std::chrono::minutes{1};
     }
     (void)sd_bus_wait(bus_ptr, 250000);  // 250ms
