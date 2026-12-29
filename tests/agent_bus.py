@@ -31,7 +31,7 @@ focus = []
 class Desktop(dbus.service.Object):
     @dbus.service.method(desktop, in_signature="susssasa{sv}i", out_signature="u")
     def Notify(self, app, old, icon, title, body, actions, hints, timeout):
-        notices.append((icon, title, body))
+        notices.append((icon, title, body, actions, hints))
         return len(notices)
 
     @dbus.service.signal(desktop, signature="us")
@@ -102,6 +102,7 @@ def test(home):
                 script.write("echo '{\"tool_name\":\"Bash\"}' | (" + approval + ")\n")
             assert "flag=1 args=-c tui.notifications=false resume --last" in run(launcher + ["resume", "--last"])
             assert len(notices) == 2, notices
+            assert all(n[3] == ["default", "Focus terminal"] for n in notices)
             assert notices[0][2] == "done" and notices[0][1].endswith(" — Completed")
             assert notices[1][2] == "Codex needs permission to use Bash."
             assert notices[1][1].endswith(" — Approval required")
@@ -117,6 +118,7 @@ def test(home):
             override.symlink_to(icons / "codex.svg")
             assert not run(client, '{"hook_event_name":"Stop"}')
             assert notices[-1][0] == str(override)
+            assert all(n[4].get("category") == "x-holonight.agent.activity" for n in notices), notices
             # A new shell owner receives live sessions without blocking registration.
             proxy = bus.get_object(service, "/org/holonight/AgentActivity1", introspect=False)
             activity = dbus.Interface(proxy, service)

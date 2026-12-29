@@ -137,6 +137,8 @@ std::uint32_t NotificationBridge::sendNotification(const AgentSession& session, 
   sd_bus_message_close_container(msg_ptr);
 
   sd_bus_message_open_container(msg_ptr, 'a', "{sv}");
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+  sd_bus_message_append(msg_ptr, "{sv}", "category", "s", "x-holonight.agent.activity");
   sd_bus_message_close_container(msg_ptr);
 
   // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)

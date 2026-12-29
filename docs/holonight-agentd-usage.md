@@ -6,6 +6,10 @@
 
 ## 1. Component Overview
 
+Every provider sends desktop notifications with the D-Bus `category` hint `x-holonight.agent.activity`,
+including completions and approval requests. HoloNight Shell uses a blue accent for these toasts unless
+the notification is critical. Notification servers that ignore the hint can still display and activate them.
+
 | Component | Type | Description |
 | :--- | :--- | :--- |
 | **`holonight-agentd`** | Daemon | Background service listening on D-Bus (`org.holonight.AgentActivity1`), maintaining session registries, and dispatching desktop notifications (`org.freedesktop.Notifications`). |
