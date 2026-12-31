@@ -21,7 +21,7 @@
 
 namespace holonightd {
 
-ScanSummary FilesystemScanner::scan(const std::filesystem::path& root) {
+ScanSummary FilesystemScanner::scan(const std::filesystem::path& root, const std::atomic_bool* stop_requested) {
   ScanSummary summary;
   std::error_code error;
 
@@ -34,7 +34,7 @@ ScanSummary FilesystemScanner::scan(const std::filesystem::path& root) {
   std::filesystem::recursive_directory_iterator iterator{
       root, std::filesystem::directory_options::skip_permission_denied, error};
 
-  while (iterator != end) {
+  while (iterator != end && (stop_requested == nullptr || !stop_requested->load(std::memory_order_relaxed))) {
     if (error) {
       ++summary.errors;
       error.clear();

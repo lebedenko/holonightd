@@ -23,6 +23,7 @@
 #include <expected>
 #include <filesystem>
 #include <optional>
+#include <regex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -46,7 +47,7 @@ enum class MatchOperator : std::uint8_t {
 [[nodiscard]] std::string_view matchOperatorToString(MatchOperator operator_val) noexcept;
 
 /// Parses string representation into MatchOperator.
-[[nodiscard]] std::expected<MatchOperator, std::string> matchOperatorFromString(std::string_view str) noexcept;
+[[nodiscard]] std::expected<MatchOperator, std::string> matchOperatorFromString(std::string_view str);
 
 /// Logical combination operator for rule conditions.
 enum class LogicOperator : std::uint8_t { All, Any };
@@ -55,7 +56,7 @@ enum class LogicOperator : std::uint8_t { All, Any };
 [[nodiscard]] std::string_view logicOperatorToString(LogicOperator operator_val) noexcept;
 
 /// Parses string representation into LogicOperator.
-[[nodiscard]] std::expected<LogicOperator, std::string> logicOperatorFromString(std::string_view str) noexcept;
+[[nodiscard]] std::expected<LogicOperator, std::string> logicOperatorFromString(std::string_view str);
 
 /// Condition criteria evaluated against observation events.
 struct RuleCondition {
@@ -66,6 +67,7 @@ struct RuleCondition {
   std::optional<Severity> min_severity;
   std::optional<std::string> target_value;
   MatchOperator value_operator{MatchOperator::Equals};
+  std::optional<std::regex> compiled_pattern;
 };
 
 /// Declarative diagnostic rule definition.
@@ -110,7 +112,8 @@ class RuleEngine {
       const std::filesystem::path& file_path);
 
   /// Scans a directory recursively and loads all valid JSON rule files.
-  std::size_t loadRulesFromDirectory(const std::filesystem::path& dir_path);
+  std::size_t loadRulesFromDirectory(const std::filesystem::path& dir_path,
+                                     std::vector<std::string>* failures = nullptr);
 
   /// Returns active registered diagnostic rules.
   [[nodiscard]] const std::vector<DiagnosticRule>& getRules() const noexcept { return rules_; }
@@ -119,8 +122,9 @@ class RuleEngine {
   void clearRules() noexcept { rules_.clear(); }
 
   /// Evaluates observation events against registered rules and produces diagnostic findings.
-  /// Guaranteed not to throw exceptions.
-  [[nodiscard]] std::vector<DiagnosticFinding> evaluate(std::span<const ObservationEvent> events) const noexcept;
+  /// Records individual failures when supplied, otherwise propagates errors.
+  [[nodiscard]] std::vector<DiagnosticFinding> evaluate(std::span<const ObservationEvent> events,
+                                                        std::vector<std::string>* failures = nullptr) const;
 
  private:
   void registerBuiltInRules();

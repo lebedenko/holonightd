@@ -12,7 +12,46 @@
 
 namespace holonightd {
 
+namespace {
+using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
+
+class Transaction {
+ public:
+  explicit Transaction(sqlite3* database) : db_{database} {}
+  Transaction(const Transaction&) = delete;
+  Transaction& operator=(const Transaction&) = delete;
+  Transaction(Transaction&&) = delete;
+  Transaction& operator=(Transaction&&) = delete;
+  ~Transaction() {
+    if (active_) {
+      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    }
+  }
+
+  std::expected<void, std::string> begin() {
+    if (sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) {
+      return std::unexpected(sqlite3_errmsg(db_));
+    }
+    active_ = true;
+    return {};
+  }
+
+  std::expected<void, std::string> commit() {
+    if (sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+      return std::unexpected(std::string("Failed to commit transaction: ") + sqlite3_errmsg(db_));
+    }
+    active_ = false;
+    return {};
+  }
+
+ private:
+  sqlite3* db_;
+  bool active_{false};
+};
+}  // namespace
+
 struct EventStore::Impl {
+  std::unique_ptr<sqlite3, decltype(&sqlite3_close)> connection{nullptr, sqlite3_close};
   sqlite3* db{nullptr};
   mutable std::mutex db_mutex;
 
@@ -22,25 +61,16 @@ struct EventStore::Impl {
     }
 
     const int open_result = sqlite3_open(db_path.c_str(), &db);
+    connection.reset(db);
     if (open_result != SQLITE_OK) {
       std::string err_msg = (db != nullptr) ? sqlite3_errmsg(db) : "Unknown SQLite error";
-      if (db != nullptr) {
-        sqlite3_close(db);
-        db = nullptr;
-      }
       throw std::runtime_error("Failed to open SQLite database at " + db_path.string() + ": " + err_msg);
     }
 
     execPragmasAndSchema();
   }
 
-  ~Impl() {
-    if (db != nullptr) {
-      sqlite3_close(db);
-      db = nullptr;
-    }
-  }
-
+  ~Impl() = default;
   Impl(const Impl&) = delete;
   Impl& operator=(const Impl&) = delete;
   Impl(Impl&&) noexcept = delete;
@@ -76,39 +106,81 @@ struct EventStore::Impl {
     }
   }
 
-  [[nodiscard]] size_t getCount() const {
+  [[nodiscard]] std::expected<size_t, std::string> measure(const char* sql) const {
     sqlite3_stmt* stmt = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM observation_events;", -1, &stmt, nullptr) != SQLITE_OK) {
-      return 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+      return std::unexpected(sqlite3_errmsg(db));
     }
-    size_t count = 0;
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-      const auto row_cnt = sqlite3_column_int64(stmt, 0);
-      count = (row_cnt > 0) ? static_cast<size_t>(row_cnt) : 0;
+    const Statement statement{stmt, sqlite3_finalize};
+    if (sqlite3_step(stmt) != SQLITE_ROW) {
+      return std::unexpected(sqlite3_errmsg(db));
     }
-    sqlite3_finalize(stmt);
-    return count;
+    const auto value = sqlite3_column_int64(stmt, 0);
+    if (sqlite3_step(stmt) != SQLITE_DONE) {
+      return std::unexpected(sqlite3_errmsg(db));
+    }
+    if (value < 0) {
+      return std::unexpected("Negative SQLite capacity measurement");
+    }
+    return static_cast<size_t>(value);
   }
 
-  [[nodiscard]] size_t getSizeBytes() const {
+  [[nodiscard]] std::expected<size_t, std::string> usedBytes() const {
+    return measure(
+        "SELECT (page_count - freelist_count) * page_size "
+        "FROM pragma_page_count, pragma_freelist_count, pragma_page_size");
+  }
+
+  [[nodiscard]] std::expected<size_t, std::string> evict(size_t count, size_t bytes, size_t target_count,
+                                                         size_t target_bytes) const {
+    if (count == target_count && bytes == target_bytes) {
+      return 0;
+    }
+    const char* delete_sql = R"(
+    DELETE FROM observation_events WHERE id IN (
+      SELECT id FROM observation_events
+      ORDER BY CASE severity
+        WHEN 'debug' THEN 0
+        WHEN 'info' THEN 1
+        WHEN 'warning' THEN 2
+        WHEN 'error' THEN 3
+        WHEN 'critical' THEN 4
+        ELSE 1 END ASC, timestamp_us ASC, id ASC
+      LIMIT ?
+    );
+  )";
+
     sqlite3_stmt* stmt = nullptr;
-    size_t page_count = 0;
-    size_t page_size = 0;
-    if (sqlite3_prepare_v2(db, "PRAGMA page_count;", -1, &stmt, nullptr) == SQLITE_OK) {
-      if (sqlite3_step(stmt) == SQLITE_ROW) {
-        const auto page_cnt = sqlite3_column_int64(stmt, 0);
-        page_count = (page_cnt > 0) ? static_cast<size_t>(page_cnt) : 0;
-      }
-      sqlite3_finalize(stmt);
+    if (sqlite3_prepare_v2(db, delete_sql, -1, &stmt, nullptr) != SQLITE_OK) {
+      return std::unexpected(std::string("Failed to prepare capacity prune statement: ") + sqlite3_errmsg(db));
     }
-    if (sqlite3_prepare_v2(db, "PRAGMA page_size;", -1, &stmt, nullptr) == SQLITE_OK) {
-      if (sqlite3_step(stmt) == SQLITE_ROW) {
-        const auto page_sz = sqlite3_column_int64(stmt, 0);
-        page_size = (page_sz > 0) ? static_cast<size_t>(page_sz) : 0;
+    const Statement statement{stmt, sqlite3_finalize};
+
+    size_t current_count = count;
+    while (current_count > target_count || bytes > target_bytes) {
+      if (current_count == 0) {
+        return std::unexpected("Cannot meet byte target with an empty event store");
       }
-      sqlite3_finalize(stmt);
+      const size_t to_delete = current_count > target_count ? current_count - target_count : 1;
+      sqlite3_reset(stmt);
+      if (sqlite3_bind_int64(stmt, 1, static_cast<int64_t>(to_delete)) != SQLITE_OK ||
+          sqlite3_step(stmt) != SQLITE_DONE) {
+        return std::unexpected(std::string("Failed to execute capacity prune deletion: ") + sqlite3_errmsg(db));
+      }
+      const auto changes = static_cast<size_t>(sqlite3_changes(db));
+      if (changes == 0 || changes > current_count) {
+        return std::unexpected("Capacity pruning made no progress");
+      }
+      current_count -= changes;
+      if (bytes > target_bytes) {
+        const auto measured = usedBytes();
+        if (!measured) {
+          return std::unexpected(measured.error());
+        }
+        bytes = *measured;
+      }
     }
-    return page_count * page_size;
+    return count - current_count;
   }
 };
 
@@ -189,6 +261,7 @@ std::expected<int64_t, std::string> EventStore::insert(const ObservationEvent& e
   if (sqlite3_prepare_v2(pimpl_->db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
     return std::unexpected(std::string("Failed to prepare INSERT statement: ") + sqlite3_errmsg(pimpl_->db));
   }
+  const Statement statement{stmt, sqlite3_finalize};
 
   const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(event.timestamp.time_since_epoch()).count();
 
@@ -228,22 +301,19 @@ std::expected<int64_t, std::string> EventStore::insert(const ObservationEvent& e
 
   if (sqlite3_step(stmt) != SQLITE_DONE) {
     std::string err = sqlite3_errmsg(pimpl_->db);
-    sqlite3_finalize(stmt);
+
     return std::unexpected("Failed to execute INSERT: " + err);
   }
 
-  sqlite3_finalize(stmt);
   return sqlite3_last_insert_rowid(pimpl_->db);
 }
 
 std::expected<size_t, std::string> EventStore::insertBatch(const std::vector<ObservationEvent>& events) {
   const std::scoped_lock lock(pimpl_->db_mutex);
 
-  char* err_msg = nullptr;
-  if (sqlite3_exec(pimpl_->db, "BEGIN TRANSACTION;", nullptr, nullptr, &err_msg) != SQLITE_OK) {
-    std::string err = (err_msg != nullptr) ? err_msg : "Transaction start error";
-    sqlite3_free(err_msg);
-    return std::unexpected("Failed to begin transaction: " + err);
+  Transaction transaction{pimpl_->db};
+  if (auto result = transaction.begin(); !result) {
+    return std::unexpected(result.error());
   }
 
   const char* sql = R"(
@@ -254,9 +324,9 @@ std::expected<size_t, std::string> EventStore::insertBatch(const std::vector<Obs
 
   sqlite3_stmt* stmt = nullptr;
   if (sqlite3_prepare_v2(pimpl_->db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
-    sqlite3_exec(pimpl_->db, "ROLLBACK;", nullptr, nullptr, nullptr);
     return std::unexpected(std::string("Failed to prepare INSERT statement: ") + sqlite3_errmsg(pimpl_->db));
   }
+  const Statement statement{stmt, sqlite3_finalize};
 
   size_t inserted_count = 0;
   for (const auto& event : events) {
@@ -299,21 +369,14 @@ std::expected<size_t, std::string> EventStore::insertBatch(const std::vector<Obs
     sqlite3_bind_text(stmt, 9, event.attributes_json.c_str(), -1, SQLITE_TRANSIENT);
 
     if (sqlite3_step(stmt) != SQLITE_DONE) {
-      sqlite3_finalize(stmt);
-      sqlite3_exec(pimpl_->db, "ROLLBACK;", nullptr, nullptr, nullptr);
       return std::unexpected(std::string("Failed batch insert step: ") + sqlite3_errmsg(pimpl_->db));
     }
     ++inserted_count;
   }
 
-  sqlite3_finalize(stmt);
-
-  if (sqlite3_exec(pimpl_->db, "COMMIT;", nullptr, nullptr, &err_msg) != SQLITE_OK) {
-    std::string err = (err_msg != nullptr) ? err_msg : "Commit error";
-    sqlite3_free(err_msg);
-    return std::unexpected("Failed to commit transaction: " + err);
+  if (auto result = transaction.commit(); !result) {
+    return std::unexpected(result.error());
   }
-
   return inserted_count;
 }
 
@@ -360,6 +423,7 @@ std::expected<std::vector<ObservationEvent>, std::string> EventStore::query(cons
   if (sqlite3_prepare_v2(pimpl_->db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
     return std::unexpected(std::string("Failed to prepare query statement: ") + sqlite3_errmsg(pimpl_->db));
   }
+  const Statement statement{stmt, sqlite3_finalize};
 
   int bind_idx = 1;
   if (filter.start_time.has_value()) {
@@ -389,12 +453,16 @@ std::expected<std::vector<ObservationEvent>, std::string> EventStore::query(cons
   }
 
   std::vector<ObservationEvent> results;
-  while (sqlite3_step(stmt) == SQLITE_ROW) {
+  int status = sqlite3_step(stmt);
+  while (status == SQLITE_ROW) {
     auto event = parseRow(stmt);
     results.push_back(std::move(event));
+    status = sqlite3_step(stmt);
+  }
+  if (status != SQLITE_DONE) {
+    return std::unexpected(std::string("Failed to query events: ") + sqlite3_errmsg(pimpl_->db));
   }
 
-  sqlite3_finalize(stmt);
   return results;
 }
 
@@ -406,17 +474,17 @@ std::expected<size_t, std::string> EventStore::pruneEvents(std::chrono::system_c
   if (sqlite3_prepare_v2(pimpl_->db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
     return std::unexpected(std::string("Failed to prepare DELETE statement: ") + sqlite3_errmsg(pimpl_->db));
   }
+  const Statement statement{stmt, sqlite3_finalize};
 
   const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(older_than.time_since_epoch()).count();
   sqlite3_bind_int64(stmt, 1, micros);
 
   if (sqlite3_step(stmt) != SQLITE_DONE) {
     std::string err = sqlite3_errmsg(pimpl_->db);
-    sqlite3_finalize(stmt);
+
     return std::unexpected("Failed to prune events: " + err);
   }
 
-  sqlite3_finalize(stmt);
   return static_cast<size_t>(sqlite3_changes(pimpl_->db));
 }
 
@@ -427,77 +495,45 @@ std::expected<size_t, std::string> EventStore::pruneEventsByAge(std::chrono::sys
 std::expected<size_t, std::string> EventStore::pruneEventsByCapacity(size_t max_bytes, size_t max_events) {
   const std::scoped_lock lock(pimpl_->db_mutex);
 
-  size_t current_count = pimpl_->getCount();
-  size_t current_bytes = pimpl_->getSizeBytes();
-
-  const bool exceed_count = (max_events > 0 && current_count > max_events);
-  const bool exceed_bytes = (max_bytes > 0 && current_bytes > max_bytes);
-
-  if (!exceed_count && !exceed_bytes) {
-    return 0;
+  Transaction transaction{pimpl_->db};
+  if (auto result = transaction.begin(); !result) {
+    return std::unexpected(result.error());
+  }
+  const auto count = pimpl_->measure("SELECT count(*) FROM observation_events");
+  if (!count) {
+    return std::unexpected(count.error());
+  }
+  const auto bytes = pimpl_->usedBytes();
+  if (!bytes) {
+    return std::unexpected(bytes.error());
+  }
+  const auto target = [](size_t limit) {
+    constexpr size_t kDenominator = 10;
+    return limit - (limit / kDenominator) - (limit % kDenominator != 0 ? 1 : 0);
+  };
+  const auto target_count = max_events != 0 && *count > max_events ? target(max_events) : *count;
+  const auto target_bytes = max_bytes != 0 && *bytes > max_bytes ? target(max_bytes) : *bytes;
+  if (*bytes > target_bytes) {
+    // Page one holds the schema. Each table and index retains its root even when empty.
+    const auto minimum = pimpl_->measure(
+        "SELECT (1 + count(*)) * page_size FROM sqlite_schema, "
+        "pragma_page_size WHERE rootpage > 0");
+    if (!minimum) {
+      return std::unexpected(minimum.error());
+    }
+    if (target_bytes < *minimum) {
+      return std::unexpected("Byte target below minimum database footprint");
+    }
   }
 
-  const size_t target_count = (max_events > 0) ? (max_events * 9 / 10) : current_count;
-  const size_t target_bytes = (max_bytes > 0) ? (max_bytes * 9 / 10) : current_bytes;
-
-  size_t total_deleted = 0;
-
-  const char* delete_sql = R"(
-    DELETE FROM observation_events WHERE id IN (
-      SELECT id FROM observation_events 
-      ORDER BY CASE severity 
-        WHEN 'debug' THEN 0 
-        WHEN 'info' THEN 1 
-        WHEN 'warning' THEN 2 
-        WHEN 'error' THEN 3 
-        WHEN 'critical' THEN 4 
-        ELSE 1 END ASC, timestamp_us ASC 
-      LIMIT ?
-    );
-  )";
-
-  sqlite3_stmt* stmt = nullptr;
-  if (sqlite3_prepare_v2(pimpl_->db, delete_sql, -1, &stmt, nullptr) != SQLITE_OK) {
-    return std::unexpected(std::string("Failed to prepare capacity prune statement: ") + sqlite3_errmsg(pimpl_->db));
+  const auto deleted = pimpl_->evict(*count, *bytes, target_count, target_bytes);
+  if (!deleted) {
+    return std::unexpected(deleted.error());
   }
-
-  while (true) {
-    current_count = pimpl_->getCount();
-    current_bytes = pimpl_->getSizeBytes();
-
-    if (current_count == 0) {
-      break;
-    }
-
-    size_t to_delete = 0;
-    if (max_events > 0 && current_count > target_count) {
-      to_delete = current_count - target_count;
-    } else if (max_bytes > 0 && current_bytes > target_bytes) {
-      to_delete = std::min<size_t>(100, current_count);
-    }
-
-    if (to_delete == 0) {
-      break;
-    }
-
-    sqlite3_reset(stmt);
-    sqlite3_bind_int64(stmt, 1, static_cast<int64_t>(to_delete));
-
-    if (sqlite3_step(stmt) != SQLITE_DONE) {
-      std::string err = sqlite3_errmsg(pimpl_->db);
-      sqlite3_finalize(stmt);
-      return std::unexpected("Failed to execute capacity prune deletion: " + err);
-    }
-
-    const int changes = sqlite3_changes(pimpl_->db);
-    if (changes == 0) {
-      break;
-    }
-    total_deleted += static_cast<size_t>(changes);
+  if (auto result = transaction.commit(); !result) {
+    return std::unexpected(result.error());
   }
-
-  sqlite3_finalize(stmt);
-  return total_deleted;
+  return *deleted;
 }
 
 std::expected<void, std::string> EventStore::checkpointWal() {

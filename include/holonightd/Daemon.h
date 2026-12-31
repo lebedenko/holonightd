@@ -47,15 +47,19 @@ class Daemon {
   void run(const std::atomic_bool& stopRequested, RunMode mode);
 
   /// Executes a single diagnostic pass and outputs formatted status report.
-  /// Returns exit code 1 if critical/error findings exist, 0 otherwise.
+  /// Returns 1 for UNHEALTHY or INCOMPLETE, 0 for OK.
   [[nodiscard]] int runStatusCheck();
 
   /// Formats findings into human-readable ASCII report.
-  [[nodiscard]] static std::string formatStatusReport(const std::vector<DiagnosticFinding>& findings);
+  [[nodiscard]] static std::string formatStatusReport(const std::vector<DiagnosticFinding>& findings,
+                                                      const std::vector<std::string>& failures = {});
+  /// Prints a report and returns its process exit code.
+  static int writeStatusReport(std::ostream& stream, const std::vector<DiagnosticFinding>& findings,
+                               const std::vector<std::string>& failures);
 
  private:
   void runIteration(const std::atomic_bool* stop_requested = nullptr);
-  [[nodiscard]] std::vector<ObservationEvent> collectAllEvents();
+  [[nodiscard]] std::vector<ObservationEvent> collectAllEvents(std::vector<std::string>& failures);
 
   Config config_;
   Logger logger_;
@@ -68,6 +72,7 @@ class Daemon {
   MemoryCollector memoryCollector_;
   PacmanCollector pacmanCollector_;
   RuleEngine ruleEngine_;
+  std::vector<std::string> rule_failures_;
 
   std::unique_ptr<EventStore> eventStore_;
   int retention_days_{30};

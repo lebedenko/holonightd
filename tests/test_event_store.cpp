@@ -3,6 +3,7 @@
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <sqlite3.h>
 
 namespace holonightd {
 
@@ -293,6 +294,126 @@ TEST_F(EventStoreTest, ExportsToJsonlAtomically) {
   EXPECT_EQ(line_count, 2);
 
   std::filesystem::remove(export_path);
+}
+
+TEST_F(EventStoreTest, UsesLivePagesAndOnlyExceededLimits) {
+  EventStore store(test_db_path);
+  ObservationEvent event;
+  event.value = std::string(16384, 'a');
+  ASSERT_TRUE(store.insertBatch(std::vector<ObservationEvent>(10, event)));
+  constexpr size_t kByteLimit = 140000;
+  const auto pruned = store.pruneEventsByCapacity(kByteLimit, 10);
+  ASSERT_TRUE(pruned);
+  EXPECT_GT(*pruned, 1U);
+  EXPECT_LT(*pruned, 10U);
+  ASSERT_TRUE(store.checkpointWal());
+  const auto physical = std::filesystem::file_size(test_db_path);
+  EXPECT_GT(physical, kByteLimit);
+  EXPECT_EQ(store.pruneEventsByCapacity(kByteLimit, 0), 0U);
+  ASSERT_TRUE(store.insert(event));
+  ASSERT_TRUE(store.checkpointWal());
+  EXPECT_EQ(std::filesystem::file_size(test_db_path), physical);
+  EXPECT_EQ(store.pruneEventsByCapacity(1000000, 4), 8U - *pruned);
+  EXPECT_EQ(store.query({})->size(), 3U);
+}
+
+TEST_F(EventStoreTest, ImpossibleLimitPreservesHistory) {
+  EventStore store(test_db_path);
+  ASSERT_TRUE(store.insertBatch(std::vector<ObservationEvent>(4)));
+  EXPECT_FALSE(store.pruneEventsByCapacity(1, 2));
+  EXPECT_EQ(store.query({})->size(), 4U);
+}
+
+namespace {
+struct SqliteFaults {
+  static inline sqlite3* connection{};
+  static int capture(sqlite3* database, char** /*error*/, const sqlite3_api_routines* /*api*/) {
+    connection = database;
+    return SQLITE_OK;
+  }
+
+  SqliteFaults() {
+    // SQLite requires this cast for extension entry points.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    sqlite3_auto_extension(reinterpret_cast<void (*)()>(capture));
+  }
+  SqliteFaults(const SqliteFaults&) = delete;
+  SqliteFaults& operator=(const SqliteFaults&) = delete;
+  SqliteFaults(SqliteFaults&&) = delete;
+  SqliteFaults& operator=(SqliteFaults&&) = delete;
+  ~SqliteFaults() {
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    sqlite3_cancel_auto_extension(reinterpret_cast<void (*)()>(capture));
+    connection = nullptr;
+  }
+};
+}  // namespace
+
+TEST_F(EventStoreTest, CapacityFaultsRollbackAllDeletions) {
+  const SqliteFaults faults;
+  EventStore store(test_db_path);
+  auto* database = SqliteFaults::connection;
+  ASSERT_NE(database, nullptr);
+  ObservationEvent event;
+  event.value = std::string(16384, 'x');
+  ASSERT_TRUE(store.insertBatch(std::vector<ObservationEvent>(10, event)));
+  ASSERT_EQ(sqlite3_exec(database,
+                         "CREATE TRIGGER stall BEFORE DELETE ON observation_events "
+                         "WHEN old.id > 1 BEGIN SELECT RAISE(IGNORE); END;",
+                         nullptr, nullptr, nullptr),
+            SQLITE_OK);
+  EXPECT_FALSE(store.pruneEventsByCapacity(100000, 0));
+  EXPECT_EQ(store.query({})->size(), 10U);
+  ASSERT_EQ(sqlite3_exec(database, "DROP TRIGGER stall", nullptr, nullptr, nullptr), SQLITE_OK);
+  sqlite3_set_authorizer(
+      database,
+      [](void* /*context*/, int action, const char* /*arg1*/, const char* /*arg2*/, const char* /*schema*/,
+         const char* /*trigger*/) { return action == SQLITE_PRAGMA ? SQLITE_DENY : SQLITE_OK; },
+      nullptr);
+  EXPECT_FALSE(store.pruneEventsByCapacity(100000, 4));
+  sqlite3_set_authorizer(database, nullptr, nullptr);
+  EXPECT_EQ(store.query({})->size(), 10U);
+  EXPECT_EQ(store.pruneEventsByCapacity(100000, 4), 7U);
+}
+
+TEST_F(EventStoreTest, FailedCommitsRollbackAndAllowRetry) {
+  const SqliteFaults faults;
+  EventStore store(test_db_path);
+  auto* database = SqliteFaults::connection;
+  ASSERT_NE(database, nullptr);
+  const std::vector<ObservationEvent> events(4);
+  sqlite3_commit_hook(database, [](void*) { return 1; }, nullptr);
+  const auto failed = store.insertBatch(events);
+  ASSERT_FALSE(failed);
+  EXPECT_NE(failed.error().find("constraint"), std::string::npos);
+  EXPECT_TRUE(sqlite3_get_autocommit(database));
+  sqlite3_commit_hook(database, nullptr, nullptr);
+  ASSERT_TRUE(store.insertBatch(events));
+  sqlite3_commit_hook(database, [](void*) { return 1; }, nullptr);
+  EXPECT_FALSE(store.pruneEventsByCapacity(0, 2));
+  EXPECT_EQ(store.query({})->size(), events.size());
+  sqlite3_commit_hook(database, nullptr, nullptr);
+  EXPECT_TRUE(store.pruneEventsByCapacity(0, 2));
+}
+
+TEST_F(EventStoreTest, InterruptedQueryCannotReplaceExport) {
+  const SqliteFaults faults;
+  EventStore store(test_db_path);
+  ASSERT_TRUE(store.insertBatch(std::vector<ObservationEvent>(20)));
+  auto* database = SqliteFaults::connection;
+  ASSERT_NE(database, nullptr);
+  const auto output = test_db_path.string() + ".jsonl";
+  std::ofstream(output) << "previous";
+  int steps = 0;
+  sqlite3_progress_handler(database, 1, [](void* data) { return ++*static_cast<int*>(data) > 50 ? 1 : 0; }, &steps);
+  EXPECT_FALSE(store.query({}));
+  steps = 0;
+  EXPECT_FALSE(store.exportToJsonl(output, {}));
+  sqlite3_progress_handler(database, 0, nullptr, nullptr);
+  std::string contents;
+  std::ifstream(output) >> contents;
+  EXPECT_EQ(contents, "previous");
+  std::filesystem::remove(output);
 }
 
 }  // namespace holonightd

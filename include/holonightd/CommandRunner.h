@@ -26,10 +26,12 @@ namespace holonightd {
 
 struct CommandResult {
   std::string command;
+  /// 124 for timeout and 125 for cancellation after process group cleanup.
   int exit_code{};
   std::string output;
   bool timed_out{false};
   bool cancelled{false};
+  /// True when the output limit is reached or shutdown discards pending output.
   bool output_truncated{false};
 };
 

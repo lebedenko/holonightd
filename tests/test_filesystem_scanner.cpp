@@ -40,5 +40,9 @@ TEST(FilesystemScannerTest, CountsFilesAndDirectories) {
   EXPECT_EQ(result.directories, std::uintmax_t{1});
   EXPECT_EQ(result.errors, std::uintmax_t{0});
 
+  const std::atomic_bool stop{true};
+  const auto cancelled = holonightd::FilesystemScanner::scan(root, &stop);
+  EXPECT_EQ(cancelled.files, 0U);
+  EXPECT_EQ(cancelled.directories, 0U);
   std::filesystem::remove_all(root);
 }

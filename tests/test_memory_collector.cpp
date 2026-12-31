@@ -15,6 +15,7 @@
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+#include "holonightd/Daemon.h"
 #include "holonightd/MemoryCollector.h"
 
 #include <chrono>
@@ -22,6 +23,7 @@
 #include <fstream>
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <sys/stat.h>
 
 namespace holonightd {
 
@@ -146,6 +148,29 @@ TEST_F(MemoryCollectorTest, VmstatOomBaselineAndDeltaTracking) {
   EXPECT_EQ(attr["total_oom_kills"].get<int>(), 7);
   EXPECT_EQ(attr["victim_pid"].get<int>(), 1234);
   EXPECT_EQ(attr["victim_name"].get<std::string>(), "python3");
+}
+
+TEST_F(MemoryCollectorTest, UnavailableSnapshotPreservesOomAndIncompleteChecks) {
+  MemoryCollectorOptions options;
+  options.proc_root = mock_proc_dir;
+  MemoryCollector collector{options};
+  std::ofstream(mock_proc_dir / "vmstat") << "oom_kill 1\n";
+  ASSERT_TRUE(collector.collect().empty());
+  ASSERT_EQ(mkfifo((mock_proc_dir / "kmsg").c_str(), 0600), 0);
+  std::ofstream(mock_proc_dir / "vmstat") << "oom_kill 2\n";
+  std::vector<std::string> failures;
+  const auto events = collector.collect(&failures);
+  ASSERT_EQ(events.size(), 1U);
+  const auto attr = nlohmann::json::parse(events.front().attributes_json);
+  EXPECT_EQ(attr["victim_name"], "unknown");
+  EXPECT_EQ(attr["victim_pid"], 0);
+  ASSERT_FALSE(failures.empty());
+  const auto findings = RuleEngine{}.evaluate(events, &failures);
+  ASSERT_EQ(findings.size(), 1U);
+  EXPECT_EQ(findings.front().rule_id, "RULE-MEMORY-001");
+  std::ostringstream report;
+  EXPECT_EQ(Daemon::writeStatusReport(report, findings, failures), 1);
+  EXPECT_NE(report.str().find("Overall Status: UNHEALTHY"), std::string::npos);
 }
 
 TEST_F(MemoryCollectorTest, HandlesMissingOrInvalidProcFilesGracefully) {

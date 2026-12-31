@@ -17,6 +17,7 @@
 #include <span>
 #include <sstream>
 #include <sys/file.h>
+#include <sys/random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <utility>
@@ -706,6 +707,50 @@ std::expected<void, std::string> copyPayload(int source_fd, const std::string& s
   return std::unexpected("Unsupported payload type for copy");
 }
 
+std::expected<void, std::string> publishCopy(const Entry& entry, int source, int parent, const std::string& filename) {
+  // Keep the staging directory private even when the destination parent is shared.
+  std::uint64_t suffix{};
+  if (getrandom(&suffix, sizeof(suffix), 0) != sizeof(suffix)) {
+    return std::unexpected("Cannot generate staging name");
+  }
+  const auto staging = ".holonight-restore-" + std::to_string(suffix);
+  if (staging == filename || mkdirat(parent, staging.c_str(), 0700) != 0) {
+    return std::unexpected("Cannot create restore staging directory");
+  }
+  const auto stage = openAt(parent, staging.c_str(), directory_flags);
+  const auto info = statAt(stage.get(), "", AT_EMPTY_PATH);
+  if (!info || !privateDirectory(*info)) {
+    if (unlinkat(parent, staging.c_str(), AT_REMOVEDIR) != 0) {
+      return std::unexpected("Cannot validate or remove restore staging directory: " + errorText());
+    }
+    return std::unexpected("Cannot validate restore staging directory");
+  }
+
+  const auto cleanup = [&](std::string error) -> std::expected<void, std::string> {
+    if (auto removed = removePayload(parent, staging, info->stx_mnt_id); !removed) {
+      error += "; staging cleanup failed: " + removed.error();
+    }
+    return std::unexpected(error);
+  };
+  constexpr auto kPayload = "payload";
+  if (auto copied = copyPayload(source, entry.name, stage.get(), kPayload, entry.location.mount_id); !copied) {
+    return cleanup("Restore copy failed: " + copied.error());
+  }
+  if (fsync(stage.get()) != 0) {
+    return cleanup("Could not sync staged copy: " + errorText());
+  }
+  if (renameat2(stage.get(), kPayload, parent, filename.c_str(), RENAME_NOREPLACE) != 0) {
+    return cleanup("Could not publish restore: " + errorText());
+  }
+  if (unlinkat(parent, staging.c_str(), AT_REMOVEDIR) != 0) {
+    return std::unexpected("Published restore, but staging cleanup failed: " + errorText());
+  }
+  if (fsync(parent) != 0) {
+    return std::unexpected("Published restore, but destination sync failed: " + errorText());
+  }
+  return {};
+}
+
 }  // namespace
 
 std::expected<void, std::string> remove(const Entry& entry) {
@@ -756,22 +801,25 @@ std::expected<void, std::string> restore(const Entry& entry, const fs::path& des
   }
   const auto source = locked->trash.files.get();
   if (renameat2(source, entry.name.c_str(), parent.get(), filename.c_str(), RENAME_NOREPLACE) == 0) {
-    return removeMetadata(entry, locked->trash);
+    if (auto metadata = removeMetadata(entry, locked->trash); !metadata) {
+      return std::unexpected("Restored payload, but metadata cleanup failed: " + metadata.error());
+    }
+    return {};
   }
-  const int error = errno;
-  if (error != EXDEV && error != EINVAL && error != EOPNOTSUPP && error != ENOSYS) {
+  if (errno != EXDEV) {
     return std::unexpected(errorText());
   }
-  if (auto copied = copyPayload(source, entry.name, parent.get(), filename, entry.location.mount_id); !copied) {
-    return std::unexpected("Restore copy failed: " + copied.error());
-  }
-  if (fsync(parent.get()) != 0) {
-    return std::unexpected("Could not sync the restore destination: " + errorText());
+
+  if (auto published = publishCopy(entry, source, parent.get(), filename); !published) {
+    return published;
   }
   if (auto removed = removePayload(source, entry.name, entry.location.mount_id); !removed) {
     return std::unexpected("Restored the copy, but could not remove the Trash payload: " + removed.error());
   }
-  return removeMetadata(entry, locked->trash);
+  if (auto metadata = removeMetadata(entry, locked->trash); !metadata) {
+    return std::unexpected("Published restore, but metadata cleanup failed: " + metadata.error());
+  }
+  return {};
 }
 
 std::vector<std::string> expire(const Policy& policy, std::chrono::system_clock::time_point now) {

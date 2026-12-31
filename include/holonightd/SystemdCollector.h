@@ -20,8 +20,8 @@
 #include "holonightd/ObservationEvent.h"
 
 #include <chrono>
+#include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #ifdef HOLONIGHTD_HAS_SYSTEMD
@@ -36,8 +36,10 @@ struct SystemdCollectorOptions {
   std::vector<std::string> ignore_units;
 };
 
-struct UnitFlappingState {
-  std::vector<std::chrono::system_clock::time_point> recent_starts;
+struct ScheduledRestart {
+  std::string unit;
+  std::string cursor;
+  std::chrono::system_clock::time_point timestamp;
 };
 
 class SystemdCollector {
@@ -46,21 +48,23 @@ class SystemdCollector {
 
   /// Performs collection scan over systemd via system D-Bus.
   /// Emits ObservationEvents for failed units, flapping restarts, and coredumps.
-  /// Safely logs a warning and returns an empty vector if D-Bus is unavailable.
-  [[nodiscard]] std::vector<ObservationEvent> collect();
+  /// Records failed checks when supplied, retaining results from independent sources.
+  [[nodiscard]] std::vector<ObservationEvent> collect(std::vector<std::string>* failures = nullptr);
+
+  /// Counts distinct scheduled restart records within the configured window.
+  [[nodiscard]] std::vector<ObservationEvent> flappingEvents(std::span<const ScheduledRestart> restarts,
+                                                             std::chrono::system_clock::time_point now) const;
 
  private:
   [[nodiscard]] bool isUnitIgnored(const std::string& unit_name) const;
-  void pruneOldTimestamps(const std::chrono::system_clock::time_point& now);
 
 #ifdef HOLONIGHTD_HAS_SYSTEMD
   void collectUnitEvents(sd_bus* bus_ptr, const std::chrono::system_clock::time_point& now,
                          std::vector<ObservationEvent>& events);
-  void collectCoredumpEvents(const std::chrono::system_clock::time_point& now, std::vector<ObservationEvent>& events);
+  void collectJournalEvents(const std::chrono::system_clock::time_point& now, std::vector<ObservationEvent>& events);
 #endif
 
   SystemdCollectorOptions options_;
-  std::unordered_map<std::string, UnitFlappingState> flapping_state_;
 };
 
 }  // namespace holonightd

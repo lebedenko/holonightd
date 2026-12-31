@@ -65,8 +65,8 @@ class StorageCollector {
   [[nodiscard]] std::vector<StorageMetrics> collectMetrics() const;
 
   /// Performs storage metrics collection across target mount points.
-  /// Does not throw exceptions on I/O or filesystem errors.
-  [[nodiscard]] std::vector<ObservationEvent> collect() const;
+  /// Records failed mount checks and propagates mount discovery errors.
+  [[nodiscard]] std::vector<ObservationEvent> collect(std::vector<std::string>* failures = nullptr) const;
 
   /// Discovers active local physical mount points by reading system mount information.
   [[nodiscard]] static std::vector<MountInfo> discoverMounts();

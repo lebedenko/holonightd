@@ -22,10 +22,13 @@ the journal. It expires complete pairs by their recorded local `DeletionDate`.
 
 Mutations lock `.holonight.lock` within the private Trash root and revalidate
 the payload and sidecar. Directory deletion stays on the original mount and
-does not follow links. Restore reserves the destination exclusively when it
-needs to copy across filesystems or when no-overwrite rename is unavailable.
-A failed copy preserves the Trash item and may leave a partial copy at the
-destination. Metadata is unlinked after successful payload removal or rename.
+does not follow links. Restore uses a no-overwrite rename on the same mount.
+Across mounts it copies into a private directory beside the destination, syncs the
+copy and publishes it with `RENAME_NOREPLACE`. If copying or publication fails,
+including when the filesystem lacks atomic no-overwrite rename, restore cleans
+up staging and preserves the Trash item. After publication it syncs the parent
+before removing the original payload and then its metadata. A post-publication
+failure reports which cleanup step failed and may leave both copies.
 
 The installed timer is pulled in on the next user-manager start. To activate
 it in an existing session, run `systemctl --user daemon-reload` followed by

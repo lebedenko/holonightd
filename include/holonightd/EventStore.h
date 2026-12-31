@@ -37,7 +37,9 @@ class EventStore {
   /// Deletes observation events older than the specified time point.
   [[nodiscard]] std::expected<size_t, std::string> pruneEventsByAge(std::chrono::system_clock::time_point older_than);
 
-  /// Prunes events down to 90% of capacity limits if thresholds are exceeded.
+  /// Prunes to 90% of each exceeded limit. Zero disables a limit.
+  /// Bytes count live SQLite pages including indexes and schema, excluding free pages and WAL.
+  /// Impossible targets and failed measurements roll back all deletions.
   /// Evicts lowest severity (Debug/Info) and oldest events first.
   [[nodiscard]] std::expected<size_t, std::string> pruneEventsByCapacity(size_t max_bytes, size_t max_events);
 

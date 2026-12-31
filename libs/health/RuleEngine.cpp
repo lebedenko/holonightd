@@ -25,6 +25,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <filesystem>
 #include <fstream>
@@ -83,7 +84,9 @@ bool evaluateNumericComparison(double event_num, double target_num, MatchOperato
   }
 }
 
-bool matchValueOperator(const EventValue& value, const std::string& target_str, MatchOperator operator_val) noexcept {
+bool matchValueOperator(const EventValue& value, const RuleCondition& condition) {
+  const auto& target_str = *condition.target_value;
+  const auto operator_val = condition.value_operator;
   std::string event_str;
   std::optional<double> event_num;
 
@@ -100,10 +103,12 @@ bool matchValueOperator(const EventValue& value, const std::string& target_str, 
           event_num = arg;
         } else if constexpr (std::is_same_v<T, std::string>) {
           event_str = arg;
-          try {
-            event_num = std::stod(arg);
-          } catch (...) {
-            // Not a numeric string
+          if (!arg.empty()) {
+            char* end = nullptr;
+            const double number = std::strtod(arg.c_str(), &end);
+            if (end != arg.c_str()) {
+              event_num = number;
+            }
           }
         }
       },
@@ -112,12 +117,7 @@ bool matchValueOperator(const EventValue& value, const std::string& target_str, 
   if (event_num.has_value() &&
       (operator_val == MatchOperator::GreaterThan || operator_val == MatchOperator::GreaterThanOrEqual ||
        operator_val == MatchOperator::LessThan || operator_val == MatchOperator::LessThanOrEqual)) {
-    try {
-      const double target_num = std::stod(target_str);
-      return evaluateNumericComparison(*event_num, target_num, operator_val);
-    } catch (...) {
-      return false;
-    }
+    return evaluateNumericComparison(*event_num, std::stod(target_str), operator_val);
   }
 
   switch (operator_val) {
@@ -127,20 +127,14 @@ bool matchValueOperator(const EventValue& value, const std::string& target_str, 
       return event_str != target_str;
     case MatchOperator::Contains:
       return event_str.contains(target_str);
-    case MatchOperator::Regex: {
-      try {
-        const std::regex regex_pattern(target_str);
-        return std::regex_search(event_str, regex_pattern);
-      } catch (...) {
-        return false;
-      }
-    }
+    case MatchOperator::Regex:
+      return std::regex_search(event_str, *condition.compiled_pattern);
     default:
       return false;
   }
 }
 
-bool matchEventToCondition(const ObservationEvent& event, const RuleCondition& condition) noexcept {
+bool matchEventToCondition(const ObservationEvent& event, const RuleCondition& condition) {
   if (condition.source.has_value() && event.source != *condition.source) {
     return false;
   }
@@ -158,8 +152,7 @@ bool matchEventToCondition(const ObservationEvent& event, const RuleCondition& c
     return false;
   }
 
-  if (condition.target_value.has_value() &&
-      !matchValueOperator(event.value, *condition.target_value, condition.value_operator)) {
+  if (condition.target_value.has_value() && !matchValueOperator(event.value, condition)) {
     return false;
   }
 
@@ -167,7 +160,7 @@ bool matchEventToCondition(const ObservationEvent& event, const RuleCondition& c
 }
 
 bool evaluateAllLogic(const DiagnosticRule& rule, std::span<const ObservationEvent> events,
-                      std::vector<ObservationEvent>& matched_events) noexcept {
+                      std::vector<ObservationEvent>& matched_events) {
   for (const auto& condition : rule.conditions) {
     bool condition_matched = false;
     for (const auto& event : events) {
@@ -184,7 +177,7 @@ bool evaluateAllLogic(const DiagnosticRule& rule, std::span<const ObservationEve
 }
 
 bool evaluateAnyLogic(const DiagnosticRule& rule, std::span<const ObservationEvent> events,
-                      std::vector<ObservationEvent>& matched_events) noexcept {
+                      std::vector<ObservationEvent>& matched_events) {
   bool rule_satisfied = false;
   for (const auto& condition : rule.conditions) {
     for (const auto& event : events) {
@@ -212,18 +205,20 @@ void parseConditionItem(const json& item, RuleCondition& cond) {
   }
   if (item.contains("min_severity") && item["min_severity"].is_string()) {
     const auto sev_res = severityFromString(item["min_severity"].get<std::string>());
-    if (sev_res.has_value()) {
-      cond.min_severity = *sev_res;
+    if (!sev_res) {
+      throw std::invalid_argument(sev_res.error());
     }
+    cond.min_severity = *sev_res;
   }
   if (item.contains("target_value") && item["target_value"].is_string()) {
     cond.target_value = item["target_value"].get<std::string>();
   }
   if (item.contains("value_operator") && item["value_operator"].is_string()) {
     const auto op_res = matchOperatorFromString(item["value_operator"].get<std::string>());
-    if (op_res.has_value()) {
-      cond.value_operator = *op_res;
+    if (!op_res) {
+      throw std::invalid_argument(op_res.error());
     }
+    cond.value_operator = *op_res;
   }
 }
 
@@ -263,7 +258,7 @@ std::string_view matchOperatorToString(MatchOperator operator_val) noexcept {
   return "equals";
 }
 
-std::expected<MatchOperator, std::string> matchOperatorFromString(std::string_view str) noexcept {
+std::expected<MatchOperator, std::string> matchOperatorFromString(std::string_view str) {
   if (str == "equals") {
     return MatchOperator::Equals;
   }
@@ -301,7 +296,7 @@ std::string_view logicOperatorToString(LogicOperator operator_val) noexcept {
   return "all";
 }
 
-std::expected<LogicOperator, std::string> logicOperatorFromString(std::string_view str) noexcept {
+std::expected<LogicOperator, std::string> logicOperatorFromString(std::string_view str) {
   if (str == "all") {
     return LogicOperator::All;
   }
@@ -313,7 +308,14 @@ std::expected<LogicOperator, std::string> logicOperatorFromString(std::string_vi
 
 RuleEngine::RuleEngine() { registerBuiltInRules(); }
 
-void RuleEngine::addRule(DiagnosticRule rule) { rules_.push_back(std::move(rule)); }
+void RuleEngine::addRule(DiagnosticRule rule) {
+  for (auto& condition : rule.conditions) {
+    if (condition.value_operator == MatchOperator::Regex && condition.target_value) {
+      condition.compiled_pattern.emplace(*condition.target_value);
+    }
+  }
+  rules_.push_back(std::move(rule));
+}
 
 void RuleEngine::registerBuiltInRules() {
   // 1. Kernel Version Mismatch
@@ -332,6 +334,7 @@ void RuleEngine::registerBuiltInRules() {
           .min_severity = Severity::Warning,
           .target_value = std::nullopt,
           .value_operator = MatchOperator::Equals,
+          .compiled_pattern = std::nullopt,
       },
   };
   kernel_rule.candidate_causes = {
@@ -356,6 +359,7 @@ void RuleEngine::registerBuiltInRules() {
           .min_severity = Severity::Warning,
           .target_value = std::nullopt,
           .value_operator = MatchOperator::Equals,
+          .compiled_pattern = std::nullopt,
       },
   };
   pacman_lock_rule.candidate_causes = {"Interrupted pacman transaction or dead process left orphan db.lck file."};
@@ -378,6 +382,7 @@ void RuleEngine::registerBuiltInRules() {
           .min_severity = Severity::Warning,
           .target_value = std::nullopt,
           .value_operator = MatchOperator::Equals,
+          .compiled_pattern = std::nullopt,
       },
       RuleCondition{
           .source = std::nullopt,
@@ -387,6 +392,7 @@ void RuleEngine::registerBuiltInRules() {
           .min_severity = Severity::Warning,
           .target_value = std::nullopt,
           .value_operator = MatchOperator::Equals,
+          .compiled_pattern = std::nullopt,
       },
   };
   storage_rule.candidate_causes = {"Filesystem volume or inode pool is nearing full capacity."};
@@ -400,26 +406,14 @@ void RuleEngine::registerBuiltInRules() {
   memory_rule.category = "memory";
   memory_rule.severity = Severity::Error;
   memory_rule.condition_logic = LogicOperator::Any;
-  memory_rule.conditions = {
-      RuleCondition{
-          .source = std::nullopt,
-          .category = "memory",
-          .subject = std::nullopt,
-          .signal = "oom_kill",
-          .min_severity = Severity::Warning,
-          .target_value = std::nullopt,
-          .value_operator = MatchOperator::Equals,
-      },
-      RuleCondition{
-          .source = std::nullopt,
-          .category = "memory",
-          .subject = std::nullopt,
-          .signal = "memory_pressure",
-          .min_severity = Severity::Warning,
-          .target_value = std::nullopt,
-          .value_operator = MatchOperator::Equals,
-      },
-  };
+  for (const auto* signal :
+       {"oom_killer_invoked", "memory_pressure_some", "memory_pressure_full", "memory_used_high"}) {
+    RuleCondition condition;
+    condition.category = "memory";
+    condition.signal = signal;
+    condition.min_severity = Severity::Warning;
+    memory_rule.conditions.push_back(std::move(condition));
+  }
   memory_rule.candidate_causes = {"High memory allocation triggered kernel OOM killer or system memory pressure."};
   memory_rule.suggested_actions = {"action.memory.identify_top_consumers", "action.memory.restart_leaking_services"};
   addRule(std::move(memory_rule));
@@ -434,12 +428,13 @@ void RuleEngine::registerBuiltInRules() {
   systemd_rule.conditions = {
       RuleCondition{
           .source = std::nullopt,
-          .category = "systemd",
+          .category = "systemd.unit",
           .subject = std::nullopt,
           .signal = "unit_failed",
           .min_severity = Severity::Warning,
           .target_value = std::nullopt,
           .value_operator = MatchOperator::Equals,
+          .compiled_pattern = std::nullopt,
       },
   };
   systemd_rule.candidate_causes = {"System service entered failed state."};
@@ -516,37 +511,48 @@ std::expected<DiagnosticRule, std::string> RuleEngine::loadRuleFromFile(const st
   return loadRuleFromJson(stream_buffer.str());
 }
 
-std::size_t RuleEngine::loadRulesFromDirectory(const std::filesystem::path& dir_path) {
-  std::error_code fs_error;
-  if (!std::filesystem::exists(dir_path, fs_error) || !std::filesystem::is_directory(dir_path, fs_error)) {
-    return 0;
-  }
-
+std::size_t RuleEngine::loadRulesFromDirectory(const std::filesystem::path& dir_path,
+                                               std::vector<std::string>* failures) {
+  const auto report = [&](const std::string& error) {
+    if (failures == nullptr) {
+      throw std::runtime_error(error);
+    }
+    failures->push_back(error);
+  };
   std::size_t loaded_count = 0;
-  const auto opts = std::filesystem::directory_options::skip_permission_denied;
-  std::filesystem::recursive_directory_iterator dir_iter(dir_path, opts, fs_error);
+  std::error_code fs_error;
+  std::filesystem::recursive_directory_iterator iter(dir_path, fs_error);
   const std::filesystem::recursive_directory_iterator end;
-
-  while (dir_iter != end && !fs_error) {
-    const auto& entry = *dir_iter;
+  while (iter != end && !fs_error) {
+    const auto& entry = *iter;
     if (entry.is_regular_file(fs_error) && entry.path().extension() == ".json") {
-      auto rule_res = loadRuleFromFile(entry.path());
-      if (rule_res.has_value()) {
-        addRule(std::move(*rule_res));
-        loaded_count++;
+      auto rule = loadRuleFromFile(entry.path());
+      if (!rule) {
+        report(entry.path().string() + ": " + rule.error());
+      } else {
+        try {
+          addRule(std::move(*rule));
+          ++loaded_count;
+        } catch (const std::exception& error) {
+          report(entry.path().string() + ": " + error.what());
+        }
       }
     }
-    dir_iter.increment(fs_error);
+    if (!fs_error) {
+      iter.increment(fs_error);
+    }
   }
-
+  if (fs_error) {
+    report(dir_path.string() + ": " + fs_error.message());
+  }
   return loaded_count;
 }
 
-std::vector<DiagnosticFinding> RuleEngine::evaluate(std::span<const ObservationEvent> events) const noexcept {
+std::vector<DiagnosticFinding> RuleEngine::evaluate(std::span<const ObservationEvent> events,
+                                                    std::vector<std::string>* failures) const {
   std::vector<DiagnosticFinding> findings;
-
-  try {
-    for (const auto& rule : rules_) {
+  for (const auto& rule : rules_) {
+    try {
       if (rule.conditions.empty()) {
         continue;
       }
@@ -570,11 +576,13 @@ std::vector<DiagnosticFinding> RuleEngine::evaluate(std::span<const ObservationE
 
         findings.push_back(std::move(finding));
       }
+    } catch (const std::exception& error) {
+      if (failures == nullptr) {
+        throw;
+      }
+      failures->push_back(rule.rule_id + ": " + error.what());
     }
-  } catch (...) {
-    // Enforce noexcept contract
   }
-
   return findings;
 }
 

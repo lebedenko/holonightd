@@ -122,6 +122,30 @@ max_events = 100000                # Default: 100,000 events
 
 See [docs/holonight-agentd-usage.md](docs/holonight-agentd-usage.md) for agent-service installation, hook configuration, and D-Bus usage.
 
+### Event retention and exports
+
+The byte limit measures live SQLite pages, including schema and indexes. SQLite can
+reuse free pages, so the database file and its write-ahead log can exceed `max_bytes`.
+When a limit is exceeded, the daemon prunes to 90% of that limit, starting with
+the lowest severity and oldest events. An impossible target or failed measurement
+rolls back capacity pruning. JSONL exports replace the destination only after a
+complete query and a successful write.
+
+### Health reports and shutdown
+
+Run `holonight-healthd --status` for a single report. `UNHEALTHY` means at least
+one error or critical finding. Otherwise, a failed check produces `INCOMPLETE`.
+Both return exit code 1. `OK` returns 0 and can include warnings. Reports list
+failed checks alongside successful findings. Periodic runs log failures and continue.
+
+Systemd flapping counts scheduled restart jobs in the configured journal window.
+Failed units come from D-Bus. Memory checks use PSI or meminfo and the vmstat OOM
+counter. Victim details may be unknown when the kernel log is unavailable.
+
+On timeout or cancellation, the daemon sends SIGTERM to the command group and
+allows 250 ms before escalating to SIGKILL. Exit codes are 124 and 125 respectively.
+Discarded output is marked as truncated.
+
 ## Trash retention
 
 The daily `holonight-trash-cleanup.timer` user unit runs retention independently

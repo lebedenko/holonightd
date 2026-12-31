@@ -164,3 +164,29 @@ TEST(RuleEngineTest, PerformanceBenchmarkUnder10ms) {
   EXPECT_LT(elapsed, 10);
   (void)findings;
 }
+
+TEST(RuleEngineTest, AllMemorySignalsTriggerAndEvaluationFailuresPreserveFindings) {
+  RuleEngine engine;
+  DiagnosticRule bad;
+  bad.rule_id = "invalid numeric comparison";
+  RuleCondition condition;
+  condition.target_value = "bad";
+  condition.value_operator = MatchOperator::GreaterThan;
+  bad.conditions.push_back(condition);
+  engine.addRule(bad);
+  for (const auto* signal :
+       {"oom_killer_invoked", "memory_pressure_some", "memory_pressure_full", "memory_used_high"}) {
+    ObservationEvent event;
+    event.category = "memory";
+    event.signal = signal;
+    event.value = 1.0;
+    event.severity = Severity::Warning;
+    std::vector<std::string> failures;
+    const auto findings = engine.evaluate(std::vector{event}, &failures);
+    ASSERT_EQ(findings.size(), 1U);
+    EXPECT_EQ(findings.front().rule_id, "RULE-MEMORY-001");
+    EXPECT_EQ(findings.front().severity, Severity::Error);
+    ASSERT_EQ(failures.size(), 1U);
+    EXPECT_NE(failures.front().find(bad.rule_id), std::string::npos);
+  }
+}

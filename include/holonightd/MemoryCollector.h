@@ -73,7 +73,7 @@ class MemoryCollector {
   [[nodiscard]] MemoryMetrics collectMetrics();
 
   /// Performs collection and converts threshold violations into observation events.
-  [[nodiscard]] std::vector<ObservationEvent> collect();
+  [[nodiscard]] std::vector<ObservationEvent> collect(std::vector<std::string>* failures = nullptr);
 
  private:
   MemoryCollectorOptions options_;

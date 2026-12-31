@@ -19,11 +19,15 @@
 
 #include "holonightd/Logger.h"
 
+#include <array>
+#include <charconv>
+#include <fcntl.h>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <regex>
 #include <sstream>
 #include <string_view>
+#include <unistd.h>
 #include <utility>
 
 namespace holonightd {
@@ -37,26 +41,24 @@ static void parsePsiLine(std::string_view line, std::optional<double>& avg10, st
   stream >> token;  // Skip "some" or "full"
 
   while (stream >> token) {
+    const auto separator = token.find('=');
+    if (separator == std::string::npos) {
+      continue;
+    }
+    const auto text = std::string_view{token}.substr(separator + 1);
+    double value{};
+    const auto parsed = std::from_chars(text.data(), std::to_address(text.end()), value);
+    if (parsed.ec != std::errc{} || parsed.ptr != std::to_address(text.end())) {
+      continue;
+    }
     if (token.starts_with("avg10=")) {
-      try {
-        avg10 = std::stod(token.substr(6));
-      } catch (...) {
-      }
+      avg10 = value;
     } else if (token.starts_with("avg60=")) {
-      try {
-        avg60 = std::stod(token.substr(6));
-      } catch (...) {
-      }
+      avg60 = value;
     } else if (token.starts_with("avg300=")) {
-      try {
-        avg300 = std::stod(token.substr(7));
-      } catch (...) {
-      }
+      avg300 = value;
     } else if (token.starts_with("total=")) {
-      try {
-        total = std::stod(token.substr(6));
-      } catch (...) {
-      }
+      total = value;
     }
   }
 }
@@ -116,7 +118,7 @@ void MemoryCollector::parseMeminfo(MemoryMetrics& metrics) const {
     }
   }
 
-  if (found_total && total_kb > 0) {
+  if (found_total && found_avail && total_kb > 0) {
     metrics.total_bytes = total_kb * 1024U;
     metrics.available_bytes = found_avail ? (avail_kb * 1024U) : 0U;
     metrics.used_bytes =
@@ -171,40 +173,41 @@ void MemoryCollector::parseVmstatOom(MemoryMetrics& metrics) {
 }
 
 void MemoryCollector::extractOomVictim(MemoryMetrics& metrics) const {
-  const auto kmsg_file = options_.proc_root / "kmsg";
-  std::ifstream input{kmsg_file};
-  if (!input) {
-    metrics.victim_pid = 0;
-    metrics.victim_name = "unknown";
+  const auto kmsg_file =
+      options_.proc_root == "/proc" ? std::filesystem::path{"/dev/kmsg"} : options_.proc_root / "kmsg";
+  constexpr size_t kRecordSize = 8192;
+  constexpr size_t kMaxRecords = 128;
+  std::array<char, kRecordSize> buffer{};
+  std::string snapshot;
+  snapshot.reserve(kRecordSize * kMaxRecords);
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+  const int descriptor = open(kmsg_file.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+  if (descriptor < 0) {
     return;
   }
-
+  for (size_t i = 0; i < kMaxRecords; ++i) {
+    const auto bytes = read(descriptor, buffer.data(), buffer.size());
+    if (bytes <= 0) {
+      break;
+    }
+    snapshot.append(buffer.data(), static_cast<size_t>(bytes));
+  }
+  close(descriptor);
+  std::istringstream input{std::move(snapshot)};
   std::string line;
   const std::regex oom_regex(R"((?:Out of memory|Killed process)[:\s]+(?:Kill process\s+)?(\d+)\s+\(([^)]+)\))",
                              std::regex::icase);
 
-  pid_t last_pid = 0;
-  std::string last_name = "unknown";
-  bool found = false;
-
   while (std::getline(input, line)) {
     std::smatch match;
     if (std::regex_search(line, match, oom_regex)) {
-      try {
-        last_pid = static_cast<pid_t>(std::stoi(match[1].str()));
-        last_name = match[2].str();
-        found = true;
-      } catch (...) {
+      const auto text = match[1].str();
+      pid_t pid{};
+      if (std::from_chars(text.data(), std::to_address(text.end()), pid).ec == std::errc{}) {
+        metrics.victim_pid = pid;
+        metrics.victim_name = match[2].str();
       }
     }
-  }
-
-  if (found) {
-    metrics.victim_pid = last_pid;
-    metrics.victim_name = last_name;
-  } else {
-    metrics.victim_pid = 0;
-    metrics.victim_name = "unknown";
   }
 }
 
@@ -218,8 +221,14 @@ MemoryMetrics MemoryCollector::collectMetrics() {
   return metrics;
 }
 
-std::vector<ObservationEvent> MemoryCollector::collect() {
+std::vector<ObservationEvent> MemoryCollector::collect(std::vector<std::string>* failures) {
   const MemoryMetrics metrics = collectMetrics();
+  if (failures != nullptr && !metrics.psi_success && !metrics.meminfo_success) {
+    failures->emplace_back("MemoryCollector: unavailable PSI and meminfo");
+  }
+  if (failures != nullptr && !metrics.vmstat_success) {
+    failures->emplace_back("MemoryCollector: unavailable vmstat OOM counter");
+  }
   std::vector<ObservationEvent> events;
 
   if (metrics.psi_success) {

@@ -84,7 +84,7 @@ std::vector<MountInfo> StorageCollector::discoverMounts() {
   std::vector<MountInfo> mounts;
   std::ifstream mounts_file{"/proc/mounts"};
   if (!mounts_file.is_open()) {
-    return mounts;
+    throw std::runtime_error("Cannot read /proc/mounts");
   }
 
   std::string line;
@@ -154,10 +154,13 @@ std::vector<StorageMetrics> StorageCollector::collectMetrics() const {
   return metrics_list;
 }
 
-std::vector<ObservationEvent> StorageCollector::collect() const {
+std::vector<ObservationEvent> StorageCollector::collect(std::vector<std::string>* failures) const {
   const auto metrics_list = collectMetrics();
   std::vector<ObservationEvent> events;
   for (const auto& metrics : metrics_list) {
+    if (!metrics.stat_success && failures != nullptr) {
+      failures->push_back("StorageCollector " + metrics.mount_path.string() + ": " + metrics.error);
+    }
     auto mount_events = eventsFromMetrics(metrics);
     events.insert(events.end(), std::make_move_iterator(mount_events.begin()),
                   std::make_move_iterator(mount_events.end()));

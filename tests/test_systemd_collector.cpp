@@ -71,6 +71,29 @@ ignore_units = ["test-ignored.service", "user@1000.service"]
   std::filesystem::remove_all(temp_dir);
 }
 
+TEST(SystemdCollectorTest, CountsDistinctScheduledRestartsWithinWindow) {
+  SystemdCollector collector({.flapping_threshold = 3, .flapping_window_seconds = 60, .ignore_units = {"ignored"}});
+  const auto now = std::chrono::system_clock::now();
+  std::vector<ScheduledRestart> jobs{
+      {.unit = "service", .cursor = "a", .timestamp = now - std::chrono::seconds{60}},
+      {.unit = "service", .cursor = "b", .timestamp = now},
+      {.unit = "service", .cursor = "b", .timestamp = now},
+      {.unit = "ignored", .cursor = "c", .timestamp = now},
+      {.unit = "ignored", .cursor = "d", .timestamp = now},
+      {.unit = "ignored", .cursor = "e", .timestamp = now},
+  };
+  EXPECT_TRUE(collector.flappingEvents(jobs, now).empty());
+  jobs.push_back({.unit = "service", .cursor = "f", .timestamp = now});
+  for (int poll = 0; poll < 4; ++poll) {
+    const auto events = collector.flappingEvents(jobs, now);
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(events.front().subject, "service");
+    EXPECT_EQ(events.front().signal, "unit_flapping");
+    EXPECT_EQ(std::get<std::string>(events.front().value), "3");
+  }
+  EXPECT_TRUE(collector.flappingEvents(jobs, now + std::chrono::seconds{1}).empty());
+}
+
 TEST(SystemdCollectorTest, CollectExecutesSafelyWithoutCrashing) {
   SystemdCollector collector;
   EXPECT_NO_THROW({

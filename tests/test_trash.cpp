@@ -3,13 +3,40 @@
 
 #include <algorithm>
 #include <barrier>
+#include <cerrno>
 #include <cstdlib>
+#include <fcntl.h>
 #include <fstream>
 #include <future>
 #include <gtest/gtest.h>
 #include <optional>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+namespace {
+thread_local int publication_error = 0;
+thread_local bool create_competitor = false;
+}  // namespace
+
+// Interpose only in the test executable to inject faults at the publication boundary.
+extern "C" int renameat2(int __oldfd, const char* __old, int __newfd, const char* __new, unsigned int flags) noexcept {
+  if (std::string_view(__old) == "payload") {
+    if (publication_error != 0) {
+      errno = publication_error;
+      return -1;
+    }
+    if (create_competitor) {
+      // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+      const int descriptor = openat(__newfd, __new, O_CREAT | O_EXCL | O_WRONLY, 0600);
+      if (descriptor >= 0) {
+        close(descriptor);
+      }
+    }
+  }
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-vararg)
+  return static_cast<int>(syscall(SYS_renameat2, __oldfd, __old, __newfd, __new, flags));
+}
 
 namespace {
 namespace fs = std::filesystem;
@@ -209,6 +236,7 @@ TEST_F(TrashTest, CrossMountCopyFailureKeepsTheTrashItem) {
   const auto scanned = scanFixture();
   ASSERT_EQ(scanned.entries.size(), 1);
   EXPECT_FALSE(trash::restore(scanned.entries.front(), target / "partial"));
+  EXPECT_TRUE(fs::is_empty(target));
   EXPECT_TRUE(fs::exists(root() / "files/item/fifo"));
   EXPECT_TRUE(fs::exists(root() / "info/item.trashinfo"));
 
@@ -217,6 +245,23 @@ TEST_F(TrashTest, CrossMountCopyFailureKeepsTheTrashItem) {
   const auto entries = scanFixture().entries;
   const auto plain = std::ranges::find(entries, std::string("plain"), &trash::Entry::name);
   ASSERT_NE(plain, entries.end());
+  publication_error = EOPNOTSUPP;
+  const auto unsupported = trash::restore(*plain, target / "unsupported");
+  publication_error = 0;
+  EXPECT_FALSE(unsupported);
+  EXPECT_TRUE(fs::is_empty(target));
+  EXPECT_TRUE(fs::exists(root() / "files/plain"));
+  EXPECT_TRUE(fs::exists(root() / "info/plain.trashinfo"));
+
+  create_competitor = true;
+  const auto race = trash::restore(*plain, target / "race");
+  create_competitor = false;
+  EXPECT_FALSE(race);
+  EXPECT_EQ(fs::file_size(target / "race"), 0U);
+  EXPECT_TRUE(fs::exists(root() / "files/plain"));
+  EXPECT_TRUE(fs::exists(root() / "info/plain.trashinfo"));
+  fs::remove(target / "race");
+  EXPECT_TRUE(fs::is_empty(target));
   EXPECT_TRUE(trash::restore(*plain, target / "restored"));
   EXPECT_FALSE(fs::exists(root() / "files/plain"));
   std::string content;

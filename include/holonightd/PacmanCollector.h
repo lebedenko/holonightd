@@ -44,6 +44,8 @@ struct PacmanCollectorOptions {
 
 /// Snapshot of raw metrics collected by PacmanCollector before mapping to events.
 struct PacmanCollectorMetrics {
+  std::vector<std::string> failures;
+
   // Kernel metrics
   std::optional<std::string> running_kernel;
   bool kernel_mismatch_detected{false};
@@ -80,8 +82,8 @@ class PacmanCollector {
   [[nodiscard]] PacmanCollectorMetrics collectMetrics() const;
 
   /// Performs pacman state diagnosis and returns normalized ObservationEvents.
-  /// Guaranteed not to throw exceptions to the caller.
-  [[nodiscard]] std::vector<ObservationEvent> collect() const noexcept;
+  /// Reports incomplete checks alongside successful observations.
+  [[nodiscard]] std::vector<ObservationEvent> collect(std::vector<std::string>* failures = nullptr) const;
 
  private:
   [[nodiscard]] std::filesystem::path resolvePath(const std::filesystem::path& relative_or_abs) const;

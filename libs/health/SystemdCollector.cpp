@@ -25,11 +25,15 @@
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <map>
 #include <memory>
+#include <set>
+#include <stdexcept>
 
 #ifdef HOLONIGHTD_HAS_SYSTEMD
 #include <systemd/sd-bus.h>
 #include <systemd/sd-journal.h>
+#include <systemd/sd-messages.h>
 #endif
 
 namespace holonightd {
@@ -45,6 +49,20 @@ struct BusDeleter {
 struct MessageDeleter {
   void operator()(sd_bus_message* msg_handle) const { sd_bus_message_unref(msg_handle); }
 };
+
+std::string journalField(sd_journal* journal, const char* key) {
+  const void* data = nullptr;
+  size_t length = 0;
+  const int result = sd_journal_get_data(journal, key, &data, &length);
+  if (result == -ENOENT) {
+    return {};
+  }
+  if (result < 0) {
+    throw std::runtime_error(std::string("Cannot read journal field ") + key);
+  }
+  const std::string_view value{static_cast<const char*>(data), length};
+  return std::string{value.substr(value.find('=') + 1)};
+}
 
 struct JournalDeleter {
   void operator()(sd_journal* journal_handle) const { sd_journal_close(journal_handle); }
@@ -67,44 +85,66 @@ bool SystemdCollector::isUnitIgnored(const std::string& unit_name) const {
   return std::ranges::any_of(options_.ignore_units, [&](const std::string& ignored) { return unit_name == ignored; });
 }
 
-void SystemdCollector::pruneOldTimestamps(const std::chrono::system_clock::time_point& now) {
-  const auto window = std::chrono::seconds{options_.flapping_window_seconds};
-  const auto cutoff = now - window;
-
-  for (auto it = flapping_state_.begin(); it != flapping_state_.end();) {
-    auto& starts = it->second.recent_starts;
-    std::erase_if(starts, [&](const auto& timepoint) { return timepoint < cutoff; });
-    if (starts.empty()) {
-      it = flapping_state_.erase(it);
-    } else {
-      ++it;
+std::vector<ObservationEvent> SystemdCollector::flappingEvents(std::span<const ScheduledRestart> restarts,
+                                                               std::chrono::system_clock::time_point now) const {
+  const auto cutoff = now - std::chrono::seconds{options_.flapping_window_seconds};
+  std::map<std::string, std::set<std::string>> jobs;
+  for (const auto& restart : restarts) {
+    if (restart.timestamp >= cutoff && restart.timestamp <= now && !isUnitIgnored(restart.unit)) {
+      jobs[restart.unit].insert(restart.cursor);
     }
   }
+  std::vector<ObservationEvent> events;
+  for (const auto& [unit, cursors] : jobs) {
+    if (cursors.size() < static_cast<size_t>(options_.flapping_threshold)) {
+      continue;
+    }
+    ObservationEvent event;
+    event.timestamp = now;
+    event.source = "systemd";
+    event.category = "systemd.unit";
+    event.subject = unit;
+    event.severity = Severity::Warning;
+    event.signal = "unit_flapping";
+    event.value = std::to_string(cursors.size());
+    event.attributes_json =
+        json{{"restart_count", cursors.size()}, {"flapping_window_seconds", options_.flapping_window_seconds}}.dump();
+    events.push_back(std::move(event));
+  }
+  return events;
 }
 
-std::vector<ObservationEvent> SystemdCollector::collect() {
+std::vector<ObservationEvent> SystemdCollector::collect(std::vector<std::string>* failures) {
   std::vector<ObservationEvent> events;
-  const auto now = std::chrono::system_clock::now();
-  pruneOldTimestamps(now);
-
+  const auto report = [&](const std::string& error) {
+    if (failures != nullptr) {
+      failures->push_back("SystemdCollector: " + error);
+    } else {
+      std::clog << error << '\n';
+    }
+  };
 #ifndef HOLONIGHTD_HAS_SYSTEMD
-  std::clog << "info: Systemd support not compiled or libsystemd unavailable; systemd collector disabled.\n";
-  return events;
+  report("Systemd support unavailable");
 #else
-  sd_bus* bus_raw = nullptr;
-  const int ret_open = sd_bus_open_system(&bus_raw);
-  if (ret_open < 0) {
-    std::clog << "info: Failed to connect to system D-Bus: " << std::strerror(-ret_open)
-              << " (systemd may be absent or running in container/chroot)\n";
-    return events;
+  const auto now = std::chrono::system_clock::now();
+  try {
+    sd_bus* bus_raw = nullptr;
+    const int ret_open = sd_bus_open_system(&bus_raw);
+    if (ret_open < 0) {
+      throw std::runtime_error(std::string("D-Bus: ") + std::strerror(-ret_open));
+    }
+    std::unique_ptr<sd_bus, BusDeleter> bus{bus_raw};
+    collectUnitEvents(bus.get(), now, events);
+  } catch (const std::exception& error) {
+    report(error.what());
   }
-  std::unique_ptr<sd_bus, BusDeleter> bus{bus_raw};
-
-  collectUnitEvents(bus.get(), now, events);
-  collectCoredumpEvents(now, events);
-
-  return events;
+  try {
+    collectJournalEvents(now, events);
+  } catch (const std::exception& error) {
+    report(error.what());
+  }
 #endif
+  return events;
 }
 
 #ifdef HOLONIGHTD_HAS_SYSTEMD
@@ -118,21 +158,20 @@ void SystemdCollector::collectUnitEvents(sd_bus* bus_ptr, const std::chrono::sys
       &error, &reply_raw, "");
 
   if (ret_call < 0) {
-    std::cerr << "warning: D-Bus ListUnits call failed: "
-              << (error.message != nullptr ? error.message : std::strerror(-ret_call)) << "\n";
+    const std::string message = error.message != nullptr ? error.message : std::strerror(-ret_call);
     sd_bus_error_free(&error);
-    return;
+    throw std::runtime_error("ListUnits: " + message);
   }
   sd_bus_error_free(&error);
 
   std::unique_ptr<sd_bus_message, MessageDeleter> reply{reply_raw};
 
   if (sd_bus_message_enter_container(reply.get(), 'a', "(ssssssouso)") < 0) {
-    std::cerr << "warning: Failed to enter ListUnits response array container\n";
-    return;
+    throw std::runtime_error("Invalid ListUnits response");
   }
 
-  while (sd_bus_message_enter_container(reply.get(), 'r', "ssssssouso") > 0) {
+  int status = 0;
+  while ((status = sd_bus_message_enter_container(reply.get(), 'r', "ssssssouso")) > 0) {
     const char* unit_name = nullptr;
     const char* description = nullptr;
     const char* load_state = nullptr;
@@ -148,7 +187,10 @@ void SystemdCollector::collectUnitEvents(sd_bus* bus_ptr, const std::chrono::sys
         reply.get(), "ssssssouso", &unit_name, &description, &load_state, &active_state, &sub_state, &followed,
         &unit_path, &job_id, &job_type, &job_path);
 
-    if (ret_read >= 0 && unit_name != nullptr) {
+    if (ret_read <= 0 || unit_name == nullptr) {
+      throw std::runtime_error("Invalid ListUnits record");
+    }
+    {
       const std::string name{unit_name};
       const std::string active{active_state != nullptr ? active_state : ""};
       const std::string sub{sub_state != nullptr ? sub_state : ""};
@@ -171,74 +213,66 @@ void SystemdCollector::collectUnitEvents(sd_bus* bus_ptr, const std::chrono::sys
         };
         event.attributes_json = attr.dump();
         events.push_back(std::move(event));
-
-        flapping_state_[name].recent_starts.push_back(now);
-        const auto restart_count = static_cast<int>(flapping_state_[name].recent_starts.size());
-        if (restart_count >= options_.flapping_threshold) {
-          ObservationEvent flap_event;
-          flap_event.timestamp = now;
-          flap_event.source = "systemd";
-          flap_event.category = "systemd.unit";
-          flap_event.subject = name;
-          flap_event.severity = Severity::Warning;
-          flap_event.signal = "unit_flapping";
-          flap_event.value = std::to_string(restart_count);
-
-          const json flap_attr = {
-              {"restart_count", restart_count},
-              {"flapping_window_seconds", options_.flapping_window_seconds},
-          };
-          flap_event.attributes_json = flap_attr.dump();
-          events.push_back(std::move(flap_event));
-        }
       }
     }
 
-    sd_bus_message_exit_container(reply.get());
+    if (sd_bus_message_exit_container(reply.get()) < 0) {
+      throw std::runtime_error("Invalid ListUnits record");
+    }
   }
 
-  sd_bus_message_exit_container(reply.get());
+  if (status < 0 || sd_bus_message_exit_container(reply.get()) < 0) {
+    throw std::runtime_error("Incomplete ListUnits response");
+  }
 }
 
-void SystemdCollector::collectCoredumpEvents(const std::chrono::system_clock::time_point& now,
-                                             std::vector<ObservationEvent>& events) {
+void SystemdCollector::collectJournalEvents(const std::chrono::system_clock::time_point& now,
+                                            std::vector<ObservationEvent>& events) {
   sd_journal* journal_raw = nullptr;
   const int ret_journal = sd_journal_open(&journal_raw, SD_JOURNAL_LOCAL_ONLY);
   if (ret_journal < 0 || journal_raw == nullptr) {
-    return;
+    throw std::runtime_error("Cannot open system journal");
   }
   std::unique_ptr<sd_journal, JournalDeleter> journal{journal_raw};
 
-  if (sd_journal_add_match(journal.get(), "MESSAGE_ID=fc2e22bc6e6f47b9b90e653896802e39", 0) < 0) {
-    return;
+  constexpr auto kRestart = SD_MESSAGE_UNIT_RESTART_SCHEDULED_STR;
+  if (sd_journal_add_match(journal.get(), "MESSAGE_ID=" SD_MESSAGE_UNIT_RESTART_SCHEDULED_STR, 0) < 0 ||
+      sd_journal_add_match(journal.get(), "MESSAGE_ID=fc2e22bc6e6f47b9b90e653896802e39", 0) < 0) {
+    throw std::runtime_error("Cannot filter system journal");
   }
 
   const auto cutoff_us = std::chrono::duration_cast<std::chrono::microseconds>(
                              (now - std::chrono::seconds{options_.flapping_window_seconds}).time_since_epoch())
                              .count();
-  sd_journal_seek_realtime_usec(journal.get(), static_cast<uint64_t>(cutoff_us));
-
-  while (sd_journal_next(journal.get()) > 0) {
-    const void* data = nullptr;
-    size_t length = 0;
-    std::string exe_name = "unknown";
-    std::string unit_name = "unknown";
-
-    if (sd_journal_get_data(journal.get(), "COREDUMP_EXE", &data, &length) >= 0 && data != nullptr) {
-      const std::string_view str{static_cast<const char*>(data), length};
-      const auto pos = str.find('=');
-      if (pos != std::string_view::npos) {
-        exe_name = std::string{str.substr(pos + 1)};
+  if (sd_journal_seek_realtime_usec(journal.get(), static_cast<uint64_t>(cutoff_us)) < 0) {
+    throw std::runtime_error("Cannot seek system journal");
+  }
+  std::vector<ScheduledRestart> restarts;
+  int status = 0;
+  while ((status = sd_journal_next(journal.get())) > 0) {
+    if (journalField(journal.get(), "MESSAGE_ID") == kRestart) {
+      auto unit = journalField(journal.get(), "UNIT");
+      if (unit.empty()) {
+        unit = journalField(journal.get(), "USER_UNIT");
       }
-    }
-    if (sd_journal_get_data(journal.get(), "COREDUMP_UNIT", &data, &length) >= 0 && data != nullptr) {
-      const std::string_view str{static_cast<const char*>(data), length};
-      const auto pos = str.find('=');
-      if (pos != std::string_view::npos) {
-        unit_name = std::string{str.substr(pos + 1)};
+      uint64_t timestamp = 0;
+      char* cursor = nullptr;
+      if (unit.empty() || sd_journal_get_realtime_usec(journal.get(), &timestamp) < 0 ||
+          sd_journal_get_cursor(journal.get(), &cursor) < 0) {
+        throw std::runtime_error("Incomplete restart record in system journal");
       }
+      const std::unique_ptr<char, decltype(&std::free)> owned_cursor{cursor, std::free};
+      restarts.push_back({
+          .unit = std::move(unit),
+          .cursor = cursor,
+          .timestamp = std::chrono::system_clock::time_point{std::chrono::microseconds{timestamp}},
+      });
+      continue;
     }
-
+    const auto exe = journalField(journal.get(), "COREDUMP_EXE");
+    const auto unit = journalField(journal.get(), "COREDUMP_UNIT");
+    const auto exe_name = exe.empty() ? "unknown" : exe;
+    const auto unit_name = unit.empty() ? "unknown" : unit;
     const std::string subject = (unit_name != "unknown" && !unit_name.empty()) ? unit_name : exe_name;
 
     if (!isUnitIgnored(subject)) {
@@ -259,6 +293,11 @@ void SystemdCollector::collectCoredumpEvents(const std::chrono::system_clock::ti
       events.push_back(std::move(cd_event));
     }
   }
+  if (status < 0) {
+    throw std::runtime_error("Incomplete system journal scan");
+  }
+  auto flapping = flappingEvents(restarts, now);
+  events.insert(events.end(), std::make_move_iterator(flapping.begin()), std::make_move_iterator(flapping.end()));
 }
 #endif
 

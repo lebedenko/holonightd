@@ -99,135 +99,131 @@ std::filesystem::path PacmanCollector::resolvePath(const std::filesystem::path& 
 PacmanCollectorMetrics PacmanCollector::collectMetrics() const {
   PacmanCollectorMetrics metrics;
 
-  std::error_code fs_error;
   const auto full_db_path = resolvePath(options_.db_path);
 
-  if (!std::filesystem::exists(full_db_path, fs_error)) {
+  if (!std::filesystem::exists(full_db_path)) {
     return metrics;
   }
 
-  if (options_.check_kernel) {
-    evaluateKernelState(metrics);
-  }
-  if (options_.check_locks) {
-    evaluateLockState(metrics);
-  }
-  if (options_.check_orphans) {
-    evaluateOrphanConfigs(metrics);
-  }
-  if (options_.check_transactions) {
-    evaluateTransactions(metrics);
-  }
-
+  const auto check = [&](bool enabled, const std::string& name, auto evaluate) {
+    if (enabled) {
+      try {
+        (this->*evaluate)(metrics);
+      } catch (const std::exception& error) {
+        metrics.failures.push_back("PacmanCollector " + name + ": " + error.what());
+      }
+    }
+  };
+  check(options_.check_kernel, "kernel", &PacmanCollector::evaluateKernelState);
+  check(options_.check_locks, "locks", &PacmanCollector::evaluateLockState);
+  check(options_.check_orphans, "orphans", &PacmanCollector::evaluateOrphanConfigs);
+  check(options_.check_transactions, "transactions", &PacmanCollector::evaluateTransactions);
   return metrics;
 }
 
-std::vector<ObservationEvent> PacmanCollector::collect() const noexcept {
+std::vector<ObservationEvent> PacmanCollector::collect(std::vector<std::string>* failures) const {
   std::vector<ObservationEvent> events;
 
-  try {
-    const auto metrics = collectMetrics();
+  const auto metrics = collectMetrics();
+  if (failures != nullptr) {
+    failures->insert(failures->end(), metrics.failures.begin(), metrics.failures.end());
+  }
 
-    if (metrics.kernel_mismatch_detected) {
-      ObservationEvent event;
-      event.source = "pacman_collector";
-      event.category = "package";
-      event.subject = "kernel";
-      event.signal = "pacman.kernel_mismatch";
-      event.severity = Severity::Warning;
-      event.value = true;
+  if (metrics.kernel_mismatch_detected) {
+    ObservationEvent event;
+    event.source = "pacman_collector";
+    event.category = "package";
+    event.subject = "kernel";
+    event.signal = "pacman.kernel_mismatch";
+    event.severity = Severity::Warning;
+    event.value = true;
 
-      const json attr = {
-          {"running_kernel", metrics.running_kernel.value_or("unknown")},
-          {"installed_modules_dirs", metrics.installed_modules_dirs},
-          {"installed_kernel_packages", metrics.installed_kernel_packages},
+    const json attr = {
+        {"running_kernel", metrics.running_kernel.value_or("unknown")},
+        {"installed_modules_dirs", metrics.installed_modules_dirs},
+        {"installed_kernel_packages", metrics.installed_kernel_packages},
+    };
+    event.attributes_json = attr.dump();
+    events.push_back(std::move(event));
+  }
+
+  if (metrics.lock.is_active || metrics.lock.is_stale) {
+    ObservationEvent event;
+    event.source = "pacman_collector";
+    event.category = "package";
+    event.subject = "pacman_db";
+
+    if (metrics.lock.is_active) {
+      event.signal = "pacman.active_lock";
+      event.severity = Severity::Info;
+      event.value = static_cast<std::int64_t>(metrics.lock.pid.value_or(0));
+
+      json attr = {
+          {"pid", metrics.lock.pid.value_or(0)},
+          {"process_name", metrics.lock.process_name.value_or("unknown")},
       };
-      event.attributes_json = attr.dump();
-      events.push_back(std::move(event));
-    }
-
-    if (metrics.lock.is_active || metrics.lock.is_stale) {
-      ObservationEvent event;
-      event.source = "pacman_collector";
-      event.category = "package";
-      event.subject = "pacman_db";
-
-      if (metrics.lock.is_active) {
-        event.signal = "pacman.active_lock";
-        event.severity = Severity::Info;
-        event.value = static_cast<std::int64_t>(metrics.lock.pid.value_or(0));
-
-        json attr = {
-            {"pid", metrics.lock.pid.value_or(0)},
-            {"process_name", metrics.lock.process_name.value_or("unknown")},
-        };
-        if (metrics.lock.lock_age_seconds.has_value()) {
-          attr["lock_age_seconds"] = *metrics.lock.lock_age_seconds;
-        }
-        event.attributes_json = attr.dump();
-      } else {
-        event.signal = "pacman.stale_lock";
-        event.severity = Severity::Warning;
-        event.value = static_cast<std::int64_t>(metrics.lock.pid.value_or(0));
-
-        json attr = {
-            {"pid", metrics.lock.pid.value_or(0)},
-            {"reason", "no_open_descriptor"},
-        };
-        if (metrics.lock.lock_age_seconds.has_value()) {
-          attr["lock_age_seconds"] = *metrics.lock.lock_age_seconds;
-        }
-        event.attributes_json = attr.dump();
+      if (metrics.lock.lock_age_seconds.has_value()) {
+        attr["lock_age_seconds"] = *metrics.lock.lock_age_seconds;
       }
-      events.push_back(std::move(event));
-    }
-
-    const auto total_orphans = metrics.pacnew_count + metrics.pacsave_count;
-    if (total_orphans > 0) {
-      ObservationEvent event;
-      event.source = "pacman_collector";
-      event.category = "package";
-      event.subject = "config_files";
-      event.signal = "pacman.pacnew_files";
-      event.value = total_orphans;
-      const bool is_warning = std::cmp_greater_equal(total_orphans, options_.warning_threshold);
-      event.severity = is_warning ? Severity::Warning : Severity::Info;
-
-      const json attr = {
-          {"pacnew_count", metrics.pacnew_count},
-          {"pacsave_count", metrics.pacsave_count},
-          {"orphan_files", metrics.orphan_files},
-      };
       event.attributes_json = attr.dump();
-      events.push_back(std::move(event));
-    }
-
-    if (metrics.interrupted_transaction_detected) {
-      ObservationEvent event;
-      event.source = "pacman_collector";
-      event.category = "package";
-      event.subject = "pacman_db";
-      event.signal = "pacman.interrupted_transaction";
+    } else {
+      event.signal = "pacman.stale_lock";
       event.severity = Severity::Warning;
-      event.value = true;
+      event.value = static_cast<std::int64_t>(metrics.lock.pid.value_or(0));
 
-      const json attr = {
-          {"reason", "temporary_transaction_artifacts_found"},
-          {"transaction_artifacts", metrics.transaction_artifacts},
+      json attr = {
+          {"pid", metrics.lock.pid.value_or(0)},
+          {"reason", "no_open_descriptor"},
       };
+      if (metrics.lock.lock_age_seconds.has_value()) {
+        attr["lock_age_seconds"] = *metrics.lock.lock_age_seconds;
+      }
       event.attributes_json = attr.dump();
-      events.push_back(std::move(event));
     }
-  } catch (...) {
-    // Catch-all to enforce noexcept contract
+    events.push_back(std::move(event));
+  }
+
+  const auto total_orphans = metrics.pacnew_count + metrics.pacsave_count;
+  if (total_orphans > 0) {
+    ObservationEvent event;
+    event.source = "pacman_collector";
+    event.category = "package";
+    event.subject = "config_files";
+    event.signal = "pacman.pacnew_files";
+    event.value = total_orphans;
+    const bool is_warning = std::cmp_greater_equal(total_orphans, options_.warning_threshold);
+    event.severity = is_warning ? Severity::Warning : Severity::Info;
+
+    const json attr = {
+        {"pacnew_count", metrics.pacnew_count},
+        {"pacsave_count", metrics.pacsave_count},
+        {"orphan_files", metrics.orphan_files},
+    };
+    event.attributes_json = attr.dump();
+    events.push_back(std::move(event));
+  }
+
+  if (metrics.interrupted_transaction_detected) {
+    ObservationEvent event;
+    event.source = "pacman_collector";
+    event.category = "package";
+    event.subject = "pacman_db";
+    event.signal = "pacman.interrupted_transaction";
+    event.severity = Severity::Warning;
+    event.value = true;
+
+    const json attr = {
+        {"reason", "temporary_transaction_artifacts_found"},
+        {"transaction_artifacts", metrics.transaction_artifacts},
+    };
+    event.attributes_json = attr.dump();
+    events.push_back(std::move(event));
   }
 
   return events;
 }
 
 void PacmanCollector::evaluateKernelState(PacmanCollectorMetrics& metrics) const {
-  std::error_code fs_error;
-
   // 1. Determine running kernel release string
   metrics.running_kernel = readOsReleaseKernel(resolvePath("proc/sys/kernel/osrelease"));
   if (!metrics.running_kernel.has_value()) {
@@ -236,9 +232,9 @@ void PacmanCollector::evaluateKernelState(PacmanCollectorMetrics& metrics) const
 
   // 2. Discover installed kernel module directories
   const auto modules_path = resolvePath("usr/lib/modules");
-  if (std::filesystem::exists(modules_path, fs_error) && std::filesystem::is_directory(modules_path, fs_error)) {
-    for (const auto& entry : std::filesystem::directory_iterator(modules_path, fs_error)) {
-      if (entry.is_directory(fs_error)) {
+  if (std::filesystem::exists(modules_path) && std::filesystem::is_directory(modules_path)) {
+    for (const auto& entry : std::filesystem::directory_iterator(modules_path)) {
+      if (entry.is_directory()) {
         metrics.installed_modules_dirs.push_back(entry.path().filename().string());
       }
     }
@@ -246,10 +242,10 @@ void PacmanCollector::evaluateKernelState(PacmanCollectorMetrics& metrics) const
 
   // 3. Discover installed kernel packages
   const auto local_db_path = resolvePath(options_.db_path) / "local";
-  if (std::filesystem::exists(local_db_path, fs_error) && std::filesystem::is_directory(local_db_path, fs_error)) {
-    for (const auto& entry : std::filesystem::directory_iterator(local_db_path, fs_error)) {
+  if (std::filesystem::exists(local_db_path) && std::filesystem::is_directory(local_db_path)) {
+    for (const auto& entry : std::filesystem::directory_iterator(local_db_path)) {
       const auto name = entry.path().filename().string();
-      if (entry.is_directory(fs_error) && name.starts_with("linux-")) {
+      if (entry.is_directory() && name.starts_with("linux-")) {
         metrics.installed_kernel_packages.push_back(name);
       }
     }
@@ -260,7 +256,7 @@ void PacmanCollector::evaluateKernelState(PacmanCollectorMetrics& metrics) const
     const auto running_release_str = *metrics.running_kernel;
     const auto target_module_dir = modules_path / running_release_str;
 
-    if (std::filesystem::exists(modules_path, fs_error) && !std::filesystem::exists(target_module_dir, fs_error)) {
+    if (std::filesystem::exists(modules_path) && !std::filesystem::exists(target_module_dir)) {
       metrics.kernel_mismatch_detected = true;
     }
   }
@@ -322,29 +318,30 @@ void PacmanCollector::evaluateLockState(PacmanCollectorMetrics& metrics) const {
       metrics.lock.process_name = std::move(process_name);
     }
   } else {
+    if (!complete || error) {
+      metrics.failures.emplace_back("PacmanCollector locks: incomplete descriptor scan");
+    }
     metrics.lock.is_stale = complete && !error && age >= kMinimumStaleAge;
   }
 }
 
 void PacmanCollector::evaluateOrphanConfigs(PacmanCollectorMetrics& metrics) const {
-  std::error_code fs_error;
   const auto etc_dir = resolvePath(options_.etc_path);
 
-  if (!std::filesystem::exists(etc_dir, fs_error) || !std::filesystem::is_directory(etc_dir, fs_error)) {
+  if (!std::filesystem::exists(etc_dir) || !std::filesystem::is_directory(etc_dir)) {
     return;
   }
 
-  const auto opts = std::filesystem::directory_options::skip_permission_denied;
-  std::filesystem::recursive_directory_iterator dir_iter(etc_dir, opts, fs_error);
+  std::filesystem::recursive_directory_iterator dir_iter(etc_dir);
   const std::filesystem::recursive_directory_iterator end;
 
-  while (dir_iter != end && !fs_error) {
+  while (dir_iter != end) {
     if (dir_iter.depth() >= static_cast<int>(options_.max_depth)) {
       dir_iter.disable_recursion_pending();
     }
 
     const auto& entry = *dir_iter;
-    if (entry.is_regular_file(fs_error)) {
+    if (entry.is_regular_file()) {
       const auto filename = entry.path().filename().string();
       if (filename.ends_with(".pacnew")) {
         metrics.pacnew_count++;
@@ -355,19 +352,18 @@ void PacmanCollector::evaluateOrphanConfigs(PacmanCollectorMetrics& metrics) con
       }
     }
 
-    dir_iter.increment(fs_error);
+    ++dir_iter;
   }
 }
 
 void PacmanCollector::evaluateTransactions(PacmanCollectorMetrics& metrics) const {
-  std::error_code fs_error;
   const auto local_db = resolvePath(options_.db_path) / "local";
 
-  if (!std::filesystem::exists(local_db, fs_error) || !std::filesystem::is_directory(local_db, fs_error)) {
+  if (!std::filesystem::exists(local_db) || !std::filesystem::is_directory(local_db)) {
     return;
   }
 
-  for (const auto& entry : std::filesystem::directory_iterator(local_db, fs_error)) {
+  for (const auto& entry : std::filesystem::directory_iterator(local_db)) {
     const auto filename = entry.path().filename().string();
     if (filename.ends_with(".tmp") || filename.starts_with("ALPM_DB_")) {
       metrics.interrupted_transaction_detected = true;

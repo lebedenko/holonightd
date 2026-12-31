@@ -50,6 +50,8 @@ struct Scan {
 // A null policy discovers active Trash locations for interactive use.
 Scan scan(const Policy* policy = nullptr);
 std::expected<void, std::string> remove(const Entry& entry);
+/// Publishes without overwriting. Cross-mount copies are staged privately and synced before publication.
+/// A cleanup error after publication can leave both the restored item and its Trash entry.
 std::expected<void, std::string> restore(const Entry& entry, const std::filesystem::path& destination = {});
 std::vector<Share> activeNfsShares();
 std::vector<std::string> expire(const Policy& policy, std::chrono::system_clock::time_point now);

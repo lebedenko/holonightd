@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 
@@ -30,7 +31,8 @@ struct ScanSummary {
 
 class FilesystemScanner {
  public:
-  [[nodiscard]] static ScanSummary scan(const std::filesystem::path& root);
+  [[nodiscard]] static ScanSummary scan(const std::filesystem::path& root,
+                                        const std::atomic_bool* stop_requested = nullptr);
 };
 
 }  // namespace holonightd

@@ -23,6 +23,7 @@
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <gtest/gtest.h>
 #include <sstream>
 #include <stdexcept>
@@ -172,4 +173,55 @@ TEST(DaemonTest, RunStatusCheckExecutesAndFormatsReport) {
   EXPECT_NE(report.find("Overall Status: OK"), std::string::npos);
 
   std::filesystem::remove(db_path);
+}
+
+TEST(DaemonTest, StatusAndExitCodeReflectFindingsAndFailedChecks) {
+  using namespace holonightd;
+  const auto check = [](const std::vector<DiagnosticFinding>& findings, const std::vector<std::string>& failures,
+                        const std::string& label, int code) {
+    std::ostringstream report;
+    EXPECT_EQ(Daemon::writeStatusReport(report, findings, failures), code);
+    EXPECT_NE(report.str().find("Overall Status: " + label), std::string::npos);
+    for (const auto& failure : failures) {
+      EXPECT_NE(report.str().find(failure), std::string::npos);
+    }
+  };
+  DiagnosticFinding warning;
+  warning.severity = Severity::Warning;
+  check({}, {}, "OK\n", 0);
+  check({warning}, {}, "OK (1 Warning)\n", 0);
+  check({}, {"missing collector"}, "INCOMPLETE\n", 1);
+  check({warning}, {"invalid rule"}, "INCOMPLETE (1 Warning)\n", 1);
+  for (auto severity : {Severity::Error, Severity::Critical}) {
+    DiagnosticFinding finding;
+    finding.severity = severity;
+    check({finding}, {}, "UNHEALTHY (", 1);
+    check({finding}, {"missing collector"}, "UNHEALTHY (", 1);
+  }
+}
+
+TEST(DaemonTest, FailedRuleFilePreservesOtherFindings) {
+  using namespace holonightd;
+  const auto dir = std::filesystem::temp_directory_path() / "holonightd-test-rules";
+  ASSERT_TRUE(std::filesystem::create_directory(dir));
+  std::ofstream(dir / "broken.json") << "{";
+  std::ofstream(dir / "valid.json") << R"({"rule_id":"custom","title":"test","category":"test",
+    "conditions":[{"signal":"unit_failed"}]})";
+  std::vector<std::string> failures;
+  RuleEngine engine;
+  EXPECT_EQ(engine.loadRulesFromDirectory(dir, &failures), 1U);
+  ASSERT_EQ(failures.size(), 1U);
+  EXPECT_NE(failures[0].find("broken.json"), std::string::npos);
+  ObservationEvent event;
+  event.category = "systemd.unit";
+  event.signal = "unit_failed";
+  event.severity = Severity::Error;
+  const auto findings = engine.evaluate(std::vector{event}, &failures);
+  EXPECT_EQ(findings.size(), 2U);
+  std::ostringstream report;
+  EXPECT_EQ(Daemon::writeStatusReport(report, findings, failures), 1);
+  EXPECT_NE(report.str().find("Overall Status: UNHEALTHY"), std::string::npos);
+  EXPECT_NE(report.str().find("RULE-SYSTEMD-001"), std::string::npos);
+  EXPECT_NE(report.str().find("broken.json"), std::string::npos);
+  std::filesystem::remove_all(dir);
 }

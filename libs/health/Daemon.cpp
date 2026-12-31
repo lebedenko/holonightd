@@ -52,7 +52,7 @@ SeverityCounts countFindingSeverities(const std::vector<DiagnosticFinding>& find
   return counts;
 }
 
-void formatSingleFinding(std::ostringstream& stream, const DiagnosticFinding& finding) {
+void formatSingleFinding(std::ostream& stream, const DiagnosticFinding& finding) {
   stream << "[" << severityToString(finding.severity) << "] " << finding.rule_id << ": " << finding.title << "\n";
   stream << "  Category: " << finding.category << "\n";
   stream << "  Matched Events (" << finding.matched_events.size() << "):\n";
@@ -132,8 +132,8 @@ Daemon::Daemon(Config config, Logger logger, std::optional<std::filesystem::path
           .check_transactions = config_.pacman.check_transactions,
       }},
       retention_days_{config_.database.retention_days.value_or(30)} {
-  if (config_.rules_dir.has_value() && std::filesystem::exists(*config_.rules_dir)) {
-    const auto loaded = ruleEngine_.loadRulesFromDirectory(*config_.rules_dir);
+  if (config_.rules_dir.has_value()) {
+    const auto loaded = ruleEngine_.loadRulesFromDirectory(*config_.rules_dir, &rule_failures_);
     logger_.info("Loaded " + std::to_string(loaded) + " custom rules from " + config_.rules_dir->string());
   }
 
@@ -147,43 +147,33 @@ Daemon::Daemon(Config config, Logger logger, std::optional<std::filesystem::path
   }
 }
 
-std::vector<ObservationEvent> Daemon::collectAllEvents() {
+std::vector<ObservationEvent> Daemon::collectAllEvents(std::vector<std::string>& failures) {
   std::vector<ObservationEvent> events;
-
-  try {
-    const auto systemd_events = systemdCollector_.collect();
-    events.insert(events.end(), systemd_events.begin(), systemd_events.end());
-  } catch (const std::exception& err) {
-    logger_.error("SystemdCollector failed: " + std::string(err.what()));
-  }
-
-  try {
-    const auto storage_events = storageCollector_.collect();
-    events.insert(events.end(), storage_events.begin(), storage_events.end());
-  } catch (const std::exception& err) {
-    logger_.error("StorageCollector failed: " + std::string(err.what()));
-  }
-
-  try {
-    const auto memory_events = memoryCollector_.collect();
-    events.insert(events.end(), memory_events.begin(), memory_events.end());
-  } catch (const std::exception& err) {
-    logger_.error("MemoryCollector failed: " + std::string(err.what()));
-  }
-
-  try {
-    const auto pacman_events = pacmanCollector_.collect();
-    events.insert(events.end(), pacman_events.begin(), pacman_events.end());
-  } catch (const std::exception& err) {
-    logger_.error("PacmanCollector failed: " + std::string(err.what()));
-  }
-
+  const auto collect = [&](const std::string& name, auto&& check) {
+    try {
+      auto observations = check();
+      events.insert(events.end(), std::make_move_iterator(observations.begin()),
+                    std::make_move_iterator(observations.end()));
+    } catch (const std::exception& error) {
+      failures.push_back(name + ": " + error.what());
+    }
+  };
+  collect("SystemdCollector", [&] { return systemdCollector_.collect(&failures); });
+  collect("StorageCollector", [&] { return storageCollector_.collect(&failures); });
+  collect("MemoryCollector", [&] { return memoryCollector_.collect(&failures); });
+  collect("PacmanCollector", [&] { return pacmanCollector_.collect(&failures); });
   return events;
 }
 
-std::string Daemon::formatStatusReport(const std::vector<DiagnosticFinding>& findings) {
+std::string Daemon::formatStatusReport(const std::vector<DiagnosticFinding>& findings,
+                                       const std::vector<std::string>& failures) {
   std::ostringstream stream;
+  writeStatusReport(stream, findings, failures);
+  return stream.str();
+}
 
+int Daemon::writeStatusReport(std::ostream& stream, const std::vector<DiagnosticFinding>& findings,
+                              const std::vector<std::string>& failures) {
   const auto now = std::chrono::system_clock::now();
   const auto time_t_now = std::chrono::system_clock::to_time_t(now);
   std::tm utc_tm{};
@@ -196,7 +186,11 @@ std::string Daemon::formatStatusReport(const std::vector<DiagnosticFinding>& fin
   stream << "                       holonightd System Status Report\n";
   stream << "================================================================================\n";
   stream << "Timestamp: " << std::put_time(&utc_tm, "%Y-%m-%dT%H:%M:%SZ") << "\n";
-  stream << "Overall Status: " << (is_unhealthy ? "UNHEALTHY" : "OK");
+  const char* status = failures.empty() ? "OK" : "INCOMPLETE";
+  if (is_unhealthy) {
+    status = "UNHEALTHY";
+  }
+  stream << "Overall Status: " << status;
 
   if (is_unhealthy) {
     stream << " (" << counts.critical << " Critical, " << counts.error << " Error)";
@@ -210,39 +204,36 @@ std::string Daemon::formatStatusReport(const std::vector<DiagnosticFinding>& fin
   stream << "--------------------------------------------------------------------------------\n\n";
 
   if (findings.empty()) {
-    stream << "No active diagnostic issues detected across system collectors.\n\n";
+    stream << "No active diagnostic issues detected in completed checks.\n\n";
   } else {
     for (const auto& finding : findings) {
       formatSingleFinding(stream, finding);
     }
   }
 
+  if (!failures.empty()) {
+    stream << "FAILED CHECKS (" << failures.size() << ")\n";
+    for (const auto& failure : failures) {
+      stream << "- " << failure << '\n';
+    }
+  }
   stream << "================================================================================\n";
   stream << "Summary: " << findings.size() << " findings detected across 4 system collectors.\n";
   stream << "================================================================================\n";
-
-  return stream.str();
+  return is_unhealthy || !failures.empty() ? 1 : 0;
 }
 
 int Daemon::runStatusCheck() {
-  const auto events = collectAllEvents();
-  const auto findings = ruleEngine_.evaluate(events);
-  const auto report = formatStatusReport(findings);
-
-  std::cout << report << '\n';
-
-  for (const auto& finding : findings) {
-    if (finding.severity == Severity::Error || finding.severity == Severity::Critical) {
-      return 1;
-    }
-  }
-  return 0;
+  auto failures = rule_failures_;
+  const auto events = collectAllEvents(failures);
+  const auto findings = ruleEngine_.evaluate(events, &failures);
+  return writeStatusReport(std::cout, findings, failures);
 }
 
 void Daemon::run(const std::atomic_bool& stopRequested, RunMode mode) {
   logger_.info("daemon started");
 
-  while (true) {
+  while (mode == RunMode::Once || !stopRequested.load()) {
     runIteration(&stopRequested);
     if (mode == RunMode::Once || stopRequested.load()) {
       break;
@@ -265,11 +256,17 @@ void Daemon::run(const std::atomic_bool& stopRequested, RunMode mode) {
 }
 
 void Daemon::runIteration(const std::atomic_bool* stop_requested) {
-  const auto scan = FilesystemScanner::scan(config_.scan_root);
+  // A requested one-shot pass still runs when the caller already set its stop flag.
+  const auto* scan_stop = stop_requested != nullptr && !stop_requested->load() ? stop_requested : nullptr;
+  const auto scan = FilesystemScanner::scan(config_.scan_root, scan_stop);
+  if (scan_stop != nullptr && scan_stop->load()) {
+    return;
+  }
   logger_.info("scan root=" + config_.scan_root.string() + " files=" + std::to_string(scan.files) +
                " directories=" + std::to_string(scan.directories));
 
-  const auto events = collectAllEvents();
+  auto failures = rule_failures_;
+  const auto events = collectAllEvents(failures);
   if (debug_) {
     logger_.debug("[telemetry] collected " + std::to_string(events.size()) + " events across collectors");
   }
@@ -300,7 +297,10 @@ void Daemon::runIteration(const std::atomic_bool* stop_requested) {
     }
   }
 
-  const auto findings = ruleEngine_.evaluate(events);
+  const auto findings = ruleEngine_.evaluate(events, &failures);
+  for (const auto& failure : failures) {
+    logger_.error(failure);
+  }
   for (const auto& finding : findings) {
     logger_.info(formatJournalFinding(finding));
   }
